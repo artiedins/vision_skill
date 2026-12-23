@@ -61,7 +61,7 @@ def resolve_tokens(effort, max_tokens):
     return HIGH_EFFORT_TOKENS if effort in ("high", "medium") else QUICK_TOKENS
 
 
-def make_payload(request):
+def make_payload(request, preloaded=None):
     slug = check_model(request.model)
     if not isinstance(request.prompt, str) or not request.prompt.strip():
         raise ValueError("provide a nonempty --prompt, --prompt-file or --prompt - for stdin")
@@ -83,6 +83,7 @@ def make_payload(request):
         max_tokens=request.max_tokens,
         schema=request.schema,
         history=request.history,
+        preloaded=preloaded,
     )
 
 
@@ -100,6 +101,8 @@ def failure_message(meta, structured):
     # reasoning-only answer is the common failure and reads as "not JSON" without this.
     finish = meta.get("finish_reason") or "no finish_reason"
     parts = [f"finish_reason={finish}"]
+    if meta.get("api_error"):
+        parts.append(f"error={str(meta['api_error'])[:200]}")
     if meta.get("reasoning_tokens"):
         spent = f"{meta['reasoning_tokens']} of max_tokens={meta.get('max_tokens')}"
         parts.append(f"reasoning_tokens={spent}")
@@ -118,7 +121,9 @@ def prompt_text_of(payload):
 
 
 def do_call(cfg, request, quiet=False, resume=False):
-    payload = make_payload(request)
+    slug = check_model(request.model)
+    encoded_images = client.encode_images(slug, endpoint_of(slug), request.image_paths)
+    payload = make_payload(request, preloaded=encoded_images)
     fingerprint = runs.fingerprint(payload)
     if resume:
         previous = next((r for r in reversed(ledger.read(cfg)) if r.get("fingerprint") == fingerprint and r.get("success")), None)
@@ -178,8 +183,8 @@ def do_call(cfg, request, quiet=False, resume=False):
     meta["seconds"] = round(time.monotonic() - started, 2)
     structured = request.json_mode or request.schema is not None
     parsed = runs.extract_json(answer) if structured else None
-    # OpenRouter sometimes omits finish_reason (seen on Gemini 3.8 Flash). A nonempty answer is
-    # complete then; length, content_filter and explicit errors still fail.
+    # OpenRouter sometimes omits finish_reason on some providers. A nonempty answer is complete
+    # then; length, content_filter and explicit errors still fail.
     finish = meta["finish_reason"]
     complete = finish in ("stop", "end_turn") or (finish is None and bool(answer.strip()))
     meta["success"] = bool(answer.strip()) and not body.get("error") and complete and (not structured or parsed is not None)
@@ -187,7 +192,7 @@ def do_call(cfg, request, quiet=False, resume=False):
     with ledger.locked(cfg):
         ledger.append(cfg, meta)
         if meta["cost"] is not None:
-            pending_path.unlink()
+            pending_path.unlink(missing_ok=True)
         total = ledger.totals(cfg)
     thread_tag = f" thread={request.thread}#{request.turn_number}" if request.thread else ""
     print(
@@ -204,7 +209,7 @@ def do_call(cfg, request, quiet=False, resume=False):
         raise ValueError(failure_message(meta, structured))
     if not quiet:
         print(json.dumps(parsed, indent=2, ensure_ascii=False) if structured else answer)
-    return {"meta": meta, "answer": answer, "parsed": parsed, "skipped": False}
+    return {"meta": meta, "answer": answer, "parsed": parsed, "skipped": False, "encoded_images": encoded_images}
 
 
 def per_million(pricing, field):
@@ -222,11 +227,13 @@ def cmd_models(cfg, args):
         entry = catalog.get(model.slug) or {}
         listed = (endpoints.get(model.slug) or {}).get("endpoints") or []
         pinned = next((e for e in listed if e.get("tag") == model.endpoint), None)
+        supported = (pinned or {}).get("supported_parameters") or []
         rows.append(
             {
                 "slug": model.slug,
                 "label": model.label,
                 "tier": model.tier,
+                "default_look": model.default_look,
                 "endpoint": model.endpoint,
                 "endpoint_listed": pinned is not None,
                 "endpoint_status": (pinned or {}).get("status"),
@@ -235,22 +242,25 @@ def cmd_models(cfg, args):
                 "completion_per_mtok": per_million((pinned or {}).get("pricing") or {}, "completion"),
                 "quantization": (pinned or {}).get("quantization"),
                 "image_input": "image" in entry.get("architecture", {}).get("input_modalities", []),
+                "structured_outputs": "structured_outputs" in supported,
                 "note": model.note,
             }
         )
     if args.json:
         print(json.dumps({"models": rows, "lookup_failures": [{"slug": s, "error": e} for s, e in failures]}, indent=2))
         return
-    print(f'{"slug":34s} {"pinned endpoint":26s} {"health":>6s} {"in $/Mtok":>9s} {"out $/Mtok":>10s} img')
+    print(f'{"slug":30s} {"pinned endpoint":24s} {"health":>6s} {"in $/Mtok":>9s} {"out $/Mtok":>10s} img')
     for row in rows:
         if any(slug == row["slug"] for slug, _ in failures):
             flag = "  <- LOOKUP FAILED"
         elif not row["endpoint_listed"]:
             flag = "  <- PIN NOT LISTED"
+        elif not row["image_input"]:
+            flag = "  <- NO IMAGE INPUT"
         else:
             flag = ""
         print(
-            f'{row["slug"]:34s} {row["endpoint"]:26s} {str(row["endpoint_status"]):>6s} '
+            f'{row["slug"]:30s} {row["endpoint"]:24s} {str(row["endpoint_status"]):>6s} '
             f'{str(row["prompt_per_mtok"]):>9s} {str(row["completion_per_mtok"]):>10s} '
             f'{"yes" if row["image_input"] else "no"}{flag}'
         )
@@ -259,61 +269,75 @@ def cmd_models(cfg, args):
     missing = [row["slug"] for row in rows if not row["endpoint_listed"]]
     if missing:
         print("vision: WARNING pinned endpoint not in the live list for: " + ", ".join(missing), file=sys.stderr)
+    no_img = [row["slug"] for row in rows if not row["image_input"]]
+    if no_img:
+        print("vision: WARNING catalog reports no image input for: " + ", ".join(no_img), file=sys.stderr)
     degraded = [f'{row["slug"]} ({row["endpoint_status"]})' for row in rows if row["endpoint_status"] not in (0, None)]
     if degraded:
         print("vision: WARNING nonzero provider health on: " + ", ".join(degraded) + "; expect slow or failing calls there", file=sys.stderr)
     print(
-        "vision: health 0 is normal; nonzero is a provider-side status flag, not a routing block. " "Prices float live; billed spend comes from usage.cost.",
+        "vision: health 0 is normal; nonzero is a provider-side status flag, not a routing block. Prices float live; billed spend comes from usage.cost.",
         file=sys.stderr,
     )
 
 
-PROBE_PROMPT = "Image 1 is a test card. Reply on one line with the large number, the color of the square " "on the left, and the shape on the right."
+PROBE_PROMPT = "Image 1 is a test card. Reply on one line with the large number, the color of the square on the left, and the shape on the right."
+
+
+def _probe_one(cfg, model, card, effort, max_tokens):
+    request = Request(
+        model=model,
+        prompt=PROBE_PROMPT,
+        image_paths=[card],
+        effort=effort,
+        max_tokens=max_tokens,
+        tag="probe",
+    )
+    try:
+        result = do_call(cfg, request, quiet=True)
+        answer = result["answer"].strip()
+        return {
+            "model": model,
+            "endpoint": endpoint_of(model),
+            "provider": result["meta"].get("provider"),
+            "routed": result["meta"].get("routing"),
+            "cost": result["meta"]["cost"],
+            "seconds": result["meta"].get("seconds"),
+            "read_number": "42" in answer,
+            "answer": answer,
+            "run": str(runs.resolve_saved_path(result["meta"]["run_md"], cfg)),
+        }
+    except (ValueError, client.ApiError) as exc:
+        # A rejected pin, an exhausted reasoning budget or an empty answer: report and continue.
+        print(f"vision: probe {model} failed: {exc}", file=sys.stderr)
+        return {"model": model, "endpoint": endpoint_of(model), "error": str(exc)}
 
 
 def cmd_probe(cfg, args):
+    if args.workers < 1:
+        raise ValueError("--workers must be at least 1")
     names = [m.strip() for m in (args.models or ",".join(config.BY_SLUG)).split(",") if m.strip()]
     models = [check_model(name) for name in names]
-    if len(models) != len(set(models)):
-        raise ValueError("probe needs a list of distinct allowed models")
+    if not models or len(models) != len(set(models)):
+        raise ValueError("probe needs a nonempty list of distinct allowed models")
     card = images.probe_card(cfg.state_dir / "probe_card.jpg")
-    rows = []
-    for model in models:
-        request = Request(
-            model=model,
-            prompt=PROBE_PROMPT,
-            image_paths=[card],
-            effort=args.effort,
-            max_tokens=args.max_tokens,
-            tag="probe",
-        )
-        try:
-            result = do_call(cfg, request, quiet=True)
-            answer = result["answer"].strip()
-            rows.append(
-                {
-                    "model": model,
-                    "endpoint": endpoint_of(model),
-                    "provider": result["meta"].get("provider"),
-                    "routed": result["meta"].get("routing"),
-                    "cost": result["meta"]["cost"],
-                    "read_number": "42" in answer,
-                    "answer": answer,
-                    "run": str(runs.resolve_saved_path(result["meta"]["run_md"], cfg)),
-                }
-            )
-        except (ValueError, client.ApiError) as exc:
-            # A rejected pin, an exhausted reasoning budget or an empty answer: report and continue.
-            rows.append({"model": model, "endpoint": endpoint_of(model), "error": str(exc)})
-            print(f"vision: probe {model} failed: {exc}", file=sys.stderr)
+    workers = min(args.workers, len(models))
+    if workers == 1:
+        rows = [_probe_one(cfg, model, card, args.effort, args.max_tokens) for model in models]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows = list(pool.map(lambda m: _probe_one(cfg, m, card, args.effort, args.max_tokens), models))
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
-        return
-    for row in rows:
-        if "error" in row:
-            print(f'{row["model"]:35s} {row["endpoint"]:26s} FAILED  {row["error"][:120]}')
-        else:
-            print(f'{row["model"]:35s} {row["endpoint"]:26s} ok  provider={row["provider"]} ' f'number_read={"yes" if row["read_number"] else "no"} cost={ledger.money(row["cost"])}')
+    else:
+        for row in rows:
+            if "error" in row:
+                print(f'{row["model"]:30s} {row["endpoint"]:24s} FAILED  {row["error"][:120]}')
+            else:
+                print(f'{row["model"]:30s} {row["endpoint"]:24s} ok  provider={row["provider"]} number_read={"yes" if row["read_number"] else "no"} cost={ledger.money(row["cost"])}')
+    failed = sum(1 for row in rows if "error" in row)
+    if failed:
+        raise ValueError(f"{failed} of {len(rows)} probe calls failed")
 
 
 def cmd_info(cfg, args):
@@ -321,7 +345,18 @@ def cmd_info(cfg, args):
 
 
 def cmd_prep(cfg, args):
-    variants = images.variant_list(args.preset, box=args.box, long_edge=args.long_edge, scale=args.scale, contrast=args.contrast, sharpen=args.sharpen, quality=args.quality, name=args.name)
+    variants = images.variant_list(
+        args.preset,
+        box=args.box,
+        long_edge=args.long_edge,
+        scale=args.scale,
+        contrast=args.contrast,
+        sharpen=args.sharpen,
+        quality=args.quality,
+        name=args.name,
+        rotate=args.rotate,
+        grid=args.grid,
+    )
     out_dir = Path(args.out) if args.out else (cfg.prepared_dir() / runs.run_name("prep", "img"))
     manifest = None
     if args.manifest:
@@ -406,6 +441,7 @@ def cmd_ask(cfg, args):
                 image_paths=request.image_paths,
                 assistant_text=result["answer"],
                 meta=result["meta"],
+                preloaded=result.get("encoded_images"),
             )
 
 
@@ -421,7 +457,7 @@ def cmd_threads(cfg, args):
             return
         for row in rows:
             marker = " *" if row["is_last"] else ""
-            print(f'{row["thread"] + marker:28s} turns={row["turns"]:<3d} model={str(row["model"]):32s} ' f'cost={ledger.money(row["cost_total"])} updated={row["updated"]}')
+            print(f'{row["thread"] + marker:28s} turns={row["turns"]:<3d} model={str(row["model"]):32s} cost={ledger.money(row["cost_total"])} updated={row["updated"]}')
         return
     if action == "show":
         name = args.name or runs.last_thread_name(cfg)
@@ -494,6 +530,10 @@ def budget_spent(rows):
 
 
 def cmd_panel(cfg, args):
+    if args.workers < 1:
+        raise ValueError("--workers must be at least 1")
+    if args.max_spend is not None and args.max_spend < 0:
+        raise ValueError("--max-spend must be nonnegative")
     models = [check_model(m.strip()) for m in args.models.split(",") if m.strip()]
     if not models or len(models) != len(set(models)):
         raise ValueError("panel needs a nonempty list of distinct allowed models")
@@ -536,6 +576,12 @@ def batch_requests(args):
         raise ValueError("tasks must be a nonempty JSON list")
     requests = []
     for index, task in enumerate(tasks, 1):
+        if not isinstance(task, dict):
+            raise ValueError(f"task {index} must be a JSON object")
+        if "model" not in task:
+            raise ValueError(f"task {index} is missing required field 'model'")
+        if "prompt" not in task:
+            raise ValueError(f"task {index} is missing required field 'prompt'")
         model = check_model(task["model"])
         groups = [task.get("images", [])]
         if task.get("images_dir"):
@@ -582,6 +628,8 @@ def batch_summary(rows, total):
 
 
 def cmd_batch(cfg, args):
+    if args.max_spend is not None and args.max_spend < 0:
+        raise ValueError("--max-spend must be nonnegative")
     requests = batch_requests(args)
     rows = []
     try:
@@ -657,13 +705,11 @@ def cmd_status(cfg, args):
 
 
 def cmd_spend(cfg, args):
+    if args.days <= 0:
+        raise ValueError("--days must be positive")
     # Account usage from OpenRouter, by day. Includes jobs this ledger did not make.
-    try:
-        rows = client.activity(cfg)
-        account = client.credits(cfg)
-    except client.ApiError as exc:
-        print(f"vision: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    rows = client.activity(cfg)
+    account = client.credits(cfg)
     if rows is None:
         raise ValueError("spend needs OR_MGMNT_KEY (or OR_API_KEY) to read account usage")
     days = {}
@@ -702,7 +748,7 @@ def build_parser():
     p.add_argument("images", nargs="+")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_info)
-    p = sub.add_parser("prep", help="oriented JPEG derivatives into scratch (or --out); never overwrite")
+    p = sub.add_parser("prep", help="oriented image derivatives into scratch (or --out); never overwrite")
     p.add_argument("images", nargs="+")
     p.add_argument("--out", help="destination directory; defaults to a fresh folder under <state_dir>/prepared/")
     p.add_argument("--preset", default="provider", choices=list(images.PRESETS))
@@ -711,6 +757,8 @@ def build_parser():
     p.add_argument("--scale", type=float, default=1.0)
     p.add_argument("--contrast", type=float, default=1.0)
     p.add_argument("--sharpen", type=float, default=1.0)
+    p.add_argument("--rotate", type=int, default=0, choices=list(images.ROTATE_ANGLES), help="rotate clockwise by 90, 180 or 270 degrees before cropping")
+    p.add_argument("--grid", nargs="?", const=10, type=int, default=0, help="draw a labeled fractional coordinate grid (default 10 divisions, range 2-20) to guide --box crops")
     p.add_argument("--quality", type=int, default=90)
     p.add_argument("--name")
     p.add_argument("--prefix", default="")
@@ -767,7 +815,7 @@ def build_parser():
     p.add_argument("--redo", action="store_true", help="intentionally repeat identical completed requests")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--effort", default="high")
+    p.add_argument("--effort", default="high", choices=["none", "minimal", "low", "medium", "high", "default"])
     p.add_argument("--max-tokens", type=int, default=0, help="output token cap; 0 picks 6000 at high/medium effort and 2000 otherwise")
     p.add_argument("--max-spend", type=float, help="stop starting new calls once this many dollars were spent in this batch")
     p.set_defaults(func=cmd_batch)
@@ -775,6 +823,7 @@ def build_parser():
     p.add_argument("--models", help="comma-separated short names or slugs; default all allowed models")
     p.add_argument("--effort", default="low", choices=["none", "minimal", "low", "medium", "high", "default"])
     p.add_argument("--max-tokens", type=int, default=800)
+    p.add_argument("--workers", type=int, default=4, help="models probed concurrently, default 4")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_probe)
     p = sub.add_parser("start")

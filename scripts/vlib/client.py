@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import http.client
 import json
 import math
 import time
@@ -38,7 +39,7 @@ def request_json(url, key="", payload=None, timeout=60, headers=None):
         if key:
             message = message.replace(key, "[redacted]")
         raise ApiError(f"HTTP {exc.code}: {message[:500]}", status=exc.code) from None
-    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         message = str(exc).replace(key, "[redacted]") if key else str(exc)
         raise ApiError(f"request failed: {message}") from None
 
@@ -48,7 +49,7 @@ def _cached(cfg, name, refresh, fetch):
     if not refresh and cache.is_file() and time.time() - cache.stat().st_mtime < CACHE_SECONDS:
         try:
             return json.loads(cache.read_text(encoding="utf-8"))
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OSError):
             pass
     data = fetch()
     ledger.write_json(cache, data)
@@ -70,7 +71,9 @@ def endpoints(cfg, refresh=False):
     cache = cfg.state_dir / "endpoints.json"
     if not refresh and cache.is_file() and time.time() - cache.stat().st_mtime < CACHE_SECONDS:
         try:
-            return json.loads(cache.read_text(encoding="utf-8")), []
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and all(model.slug in cached for model in config.ALLOWED):
+                return cached, []
         except (ValueError, OSError):
             pass
     fetched = {}
@@ -95,16 +98,21 @@ def provider_block(endpoint):
     return block
 
 
-def user_message(slug, endpoint, prompt, image_paths):
-    content = [{"type": "text", "text": prompt}]
+def encode_images(slug, endpoint, image_paths):
     limits = config.UPLOAD_LIMITS.get((slug, endpoint), {})
-    for path in image_paths or []:
-        mime, data = images.upload_bytes(path, max_bytes=limits.get("image_bytes", 0))
+    max_bytes = limits.get("image_bytes", 0)
+    return [images.upload_bytes(path, max_bytes=max_bytes) for path in (image_paths or [])]
+
+
+def user_message(slug, endpoint, prompt, image_paths, preloaded=None):
+    content = [{"type": "text", "text": prompt}]
+    encoded = preloaded if preloaded is not None else encode_images(slug, endpoint, image_paths)
+    for mime, data in encoded:
         content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}})
     return {"role": "user", "content": content}
 
 
-def build_payload(slug, endpoint, prompt, image_paths, system=None, effort="high", max_tokens=4000, schema=None, history=None):
+def build_payload(slug, endpoint, prompt, image_paths, system=None, effort="high", max_tokens=4000, schema=None, history=None, preloaded=None):
     limits = config.UPLOAD_LIMITS.get((slug, endpoint), {})
     messages = []
     if system:
@@ -112,7 +120,7 @@ def build_payload(slug, endpoint, prompt, image_paths, system=None, effort="high
     for turn in history or []:
         messages.append(user_message(slug, endpoint, turn["user_text"], turn.get("image_paths") or []))
         messages.append({"role": "assistant", "content": turn["assistant_text"]})
-    messages.append(user_message(slug, endpoint, prompt, image_paths))
+    messages.append(user_message(slug, endpoint, prompt, image_paths, preloaded=preloaded))
     payload = {"model": slug, "messages": messages, "max_tokens": max_tokens, "provider": provider_block(endpoint), "usage": {"include": True}}
     if effort != "default":
         payload["reasoning"] = {"effort": effort}
@@ -160,6 +168,12 @@ def usage_record(body, slug):
             cost = None
     except (TypeError, ValueError):
         cost = None
+    error_obj = body.get("error")
+    api_error = None
+    if isinstance(error_obj, dict):
+        api_error = error_obj.get("message") or json.dumps(error_obj, ensure_ascii=False)
+    elif error_obj:
+        api_error = str(error_obj)
     return {
         "model": slug,
         "response_model": body.get("model"),
@@ -169,6 +183,7 @@ def usage_record(body, slug):
         "cost": cost,
         "cost_source": "usage.cost" if cost is not None else "unknown",
         "finish_reason": (body.get("choices") or [{}])[0].get("finish_reason"),
+        "api_error": api_error,
         "provider": body.get("provider"),
         "routing": routing_of(body),
         "generation_id": body.get("id"),

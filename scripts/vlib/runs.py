@@ -82,18 +82,8 @@ def write_run(cfg, name, request, response, answer, meta):
     return {"md": str(md_path), "json": str(json_path)}
 
 
-def extract_json(text):
-    # Models often write one line of lead-in before the object ("Here is the JSON:"). Fall back to
-    # scanning for the first decodable object or array instead of returning None for the whole answer.
-    text = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
-    if fenced:
-        text = fenced.group(1).strip()
-    candidates = [text]
+def _parse_json_candidates(candidates):
     decoder = json.JSONDecoder()
-    for index, character in enumerate(text):
-        if character in "[{":
-            candidates.append(text[index:])
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
@@ -109,6 +99,23 @@ def extract_json(text):
         if isinstance(parsed, (dict, list)):
             return parsed
     return None
+
+
+def extract_json(text):
+    # Models often wrap JSON in a fenced block with lead-in or trailing prose (which itself may
+    # contain bracketed citations like [1] or [illegible]). Try fenced blocks first before
+    # scanning raw text for the first decodable object or array.
+    text = text.strip()
+    fenced_blocks = [m.group(1).strip() for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.S)]
+    if fenced_blocks:
+        parsed = _parse_json_candidates(fenced_blocks)
+        if parsed is not None:
+            return parsed
+    candidates = [text]
+    for index, character in enumerate(text):
+        if character in "[{":
+            candidates.append(text[index:])
+    return _parse_json_candidates(candidates)
 
 
 def schema_from_file(path):
@@ -157,19 +164,24 @@ def load_thread(cfg, name):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def snapshot_turn_images(cfg, name, turn_number, image_paths):
+def snapshot_turn_images(cfg, name, turn_number, image_paths, preloaded=None):
     # Browser workflows routinely reuse a fixed screenshot path such as files.path('shot.png').
     # Snapshotting each turn's normalized image into <thread>_media keeps earlier turns intact even
-    # when the caller overwrites or deletes the original file before a follow-up turn. The ".norm."
-    # marker makes images.upload_bytes send these bytes verbatim, so a five-turn thread does not
-    # JPEG-recompress the first turn five times.
-    if not image_paths:
+    # when the caller overwrites or deletes the original file before a follow-up turn. Passing
+    # preloaded (mime, bytes) avoids re-reading or re-encoding the source after the network call.
+    # The ".norm." marker makes images.upload_bytes send these bytes verbatim on later turns.
+    if preloaded is not None:
+        encoded = list(preloaded)
+    elif image_paths:
+        encoded = [images.upload_bytes(src) for src in image_paths]
+    else:
+        return []
+    if not encoded:
         return []
     media_dir = thread_media_dir(cfg, name)
     media_dir.mkdir(parents=True, exist_ok=True)
     saved = []
-    for index, src in enumerate(image_paths, 1):
-        mime, data = images.upload_bytes(src)
+    for index, (mime, data) in enumerate(encoded, 1):
         ext = "jpg" if mime == "image/jpeg" else "png"
         dest = media_dir / f"turn{turn_number:03d}_{index:02d}{images.NORMALIZED_MARK}{ext}"
         dest.write_bytes(data)
@@ -199,7 +211,7 @@ def thread_history(cfg, thread):
     return history
 
 
-def append_thread_turn(cfg, name, model, system, effort, user_text, image_paths, assistant_text, meta):
+def append_thread_turn(cfg, name, model, system, effort, user_text, image_paths, assistant_text, meta, preloaded=None):
     key = thread_key(name)
     existing = load_thread(cfg, name)
     when = meta.get("when") or time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -215,7 +227,7 @@ def append_thread_turn(cfg, name, model, system, effort, user_text, image_paths,
             "turns": [],
         }
     turn_number = len(existing["turns"]) + 1
-    snaps = snapshot_turn_images(cfg, name, turn_number, image_paths)
+    snaps = snapshot_turn_images(cfg, name, turn_number, image_paths, preloaded=preloaded)
     existing["turns"].append(
         {
             "turn": turn_number,

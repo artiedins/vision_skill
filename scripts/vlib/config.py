@@ -23,20 +23,73 @@ class Model:
 # tag with allow_fallbacks false, so a call either reaches this endpoint or fails loudly.
 # A tag without a region segment also matches that provider's regional siblings (for example
 # amazon-bedrock includes amazon-bedrock/us-east-1). Pass the region form to narrow it further.
-# Chosen from the 99-item SightBench v2 results in the owning project's
-# COMBINED_RESULTS.CSV: every model here scored above rank 8, and the token cost
-# per call is small enough for routine use. Google models run on flex
-# service tiers; for Gemini 4 the only flex pin OpenRouter lists is
-# google-ai-studio/flex (no google-vertex/*/flex exists for those three).
+# Google Gemini 4 flex models use google-ai-studio/flex where listed; Argon only has
+# google-vertex/global (and priority) on OpenRouter, so it is pinned there.
 ALLOWED = [
-    Model("openai/gpt-6.1-terra", "GPT-6.1 Terra", "openai/flex", "cheap", "Default general work at low effort: fast screenshot, UI, document, and exact-coordinate reading.", default_look=True),
-    Model("google/gemini-3.8-flash", "Gemini 3.8 Flash", "google-vertex/global/flex", "cheap", "Bulk passes over plots, tables and inventory; the cheap reliable figure check at low effort."),
-    Model("google/gemini-4-hydrogen", "Gemini 4 Hydrogen", "google-ai-studio/flex", "mid", "Fast Gemini 4 reading of charts and structured scenes; the lowest-latency Gemini 4."),
     Model(
-        "google/gemini-3.1-pro-preview", "Gemini 3.1 Pro", "google-vertex/global/flex", "mid", "Constrained comparison between named candidates; flex latency has reached 190 s, so raise --timeout."
+        "openai/gpt-6.1-terra",
+        "GPT-6.1 Terra",
+        "openai/flex",
+        "cheap",
+        "Default for look and general checks at low effort: fast UI, screenshot, document, and coordinate reading.",
+        default_look=True,
     ),
-    Model("google/gemini-4-argon", "Gemini 4 Argon", "google-ai-studio/flex", "premium", "Strong all-round Gemini 4 reading and the best-scoring Google model on SightBench v2."),
-    Model("google/gemini-4-neon", "Gemini 4 Neon", "google-ai-studio/flex", "premium", "Second Gemini 4 opinion; scored level with Argon on SightBench v2 at higher cost."),
+    Model(
+        "meta/muse-ember-1.1",
+        "Muse Ember 1.1",
+        "google-vertex/global",
+        "cheap",
+        "Ultra-cheap multimodal reader for bulk passes, triage, and figure checks; high throughput on Vertex.",
+    ),
+    Model(
+        "google/gemini-4-hydrogen",
+        "Gemini 4 Hydrogen",
+        "google-ai-studio/flex",
+        "mid",
+        "Fast Gemini 4 reading of charts, tables, and structured scenes on Google AI Studio flex.",
+    ),
+    Model(
+        "google/gemini-helium",
+        "Gemini Helium",
+        "google-ai-studio/flex",
+        "mid",
+        "Mid-tier Gemini on Google AI Studio flex; same list price as Hydrogen.",
+    ),
+    Model(
+        "google/gemini-4-neon",
+        "Gemini 4 Neon",
+        "google-ai-studio/flex",
+        "mid",
+        "Stronger Gemini 4 reader on Google AI Studio flex for dense layouts and subtle visual details.",
+    ),
+    Model(
+        "google/gemini-4-carbon",
+        "Gemini 4 Carbon",
+        "google-ai-studio/flex",
+        "premium",
+        "High-capability Gemini 4 on Google AI Studio flex for difficult scenes, geometry, and comparisons.",
+    ),
+    Model(
+        "google/gemini-4-argon",
+        "Gemini 4 Argon",
+        "google-vertex/global",
+        "premium",
+        "Top Gemini 4 reader; no flex pin is listed on OpenRouter, so pinned to google-vertex/global.",
+    ),
+    Model(
+        "openai/gpt-6.2-sol",
+        "GPT-6.2 Sol",
+        "amazon-bedrock/global",
+        "mid",
+        "Recent OpenAI mid-tier reader on Amazon Bedrock; use --json rather than --schema on this pin.",
+    ),
+    Model(
+        "openai/gpt-6.3-astra",
+        "GPT-6.3 Astra",
+        "amazon-bedrock/global",
+        "premium",
+        "Flagship OpenAI reader on Amazon Bedrock for hard reasoning, tie-breaks, and cross-family verification.",
+    ),
 ]
 BY_SLUG = {m.slug: m for m in ALLOWED}
 SHORT = {m.slug.split("/")[1]: m.slug for m in ALLOWED}
@@ -93,19 +146,41 @@ def read_env_file(path):
     return values
 
 
+def _env_candidates():
+    # Priority order: cwd/.env, <project>/.env when installed under <project>/skills/vision_skill,
+    # /workspace/.env (the sandbox mount point inside run_agent.sh), then SKILL_ROOT/.env.
+    raw = [Path.cwd() / ".env"]
+    if SKILL_ROOT.parent.name == "skills":
+        raw.append(SKILL_ROOT.parents[1] / ".env")
+    raw.extend([Path("/workspace/.env"), SKILL_ROOT / ".env"])
+    seen = set()
+    ordered = []
+    for path in raw:
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(path)
+    return ordered
+
+
 def find_env_file(explicit=None):
     if explicit is not None:
         path = Path(explicit).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"explicit .env file does not exist: {path}")
         return path
-    # Check cwd/.env first, then <project>/.env when installed under <project>/skills/vision_skill,
-    # then /workspace/.env (the sandbox mount point inside run_agent.sh), then SKILL_ROOT/.env.
-    candidates = [Path.cwd() / ".env"]
-    if SKILL_ROOT.parent.name == "skills":
-        candidates.append(SKILL_ROOT.parents[1] / ".env")
-    candidates.extend([Path("/workspace/.env"), SKILL_ROOT / ".env"])
-    return next((p for p in candidates if p.is_file()), None)
+    existing = [p for p in _env_candidates() if p.is_file()]
+    if not existing:
+        return None
+    # Prefer the first existing .env that actually defines OR_API_KEY so an unrelated project .env
+    # without OpenRouter credentials does not shadow skills/vision_skill/.env.
+    for path in existing:
+        try:
+            if read_env_file(path).get("OR_API_KEY"):
+                return path
+        except (ValueError, OSError):
+            continue
+    return existing[0]
 
 
 @dataclass
@@ -127,8 +202,19 @@ class Config:
 
 
 def load_config(env_file=None, state_dir=None, timeout=None):
-    file = find_env_file(env_file)
-    values = read_env_file(file) if file else {}
+    if env_file is not None:
+        file = find_env_file(env_file)
+        values = read_env_file(file)
+    else:
+        file = find_env_file(None)
+        values = {}
+        # Merge candidate .env files in reverse priority so higher-priority files win on conflicts
+        # while a fallback .env can still supply OR_API_KEY or OR_MGMNT_KEY.
+        for candidate in reversed([p for p in _env_candidates() if p.is_file()]):
+            parsed = read_env_file(candidate)
+            for k, v in parsed.items():
+                if v:
+                    values[k] = v
 
     # .env first, then a variable of the same name in the process environment.
     def setting(name):

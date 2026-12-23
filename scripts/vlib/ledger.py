@@ -79,7 +79,15 @@ def pending_path(cfg, request_id):
 def pending(cfg):
     # Leftover in-flight records: evidence after an ambiguous failure, never a block.
     directory = cfg.state_dir / "pending"
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(directory.glob("*.json"))] if directory.is_dir() else []
+    if not directory.is_dir():
+        return []
+    items = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            items.append(json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+    return items
 
 
 def start_session(cfg, note=""):

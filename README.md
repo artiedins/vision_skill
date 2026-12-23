@@ -3,8 +3,9 @@
 A stand-alone skill for image understanding and multi-turn visual conversation across the allowed
 OpenRouter vision models. Each model is pinned to one provider endpoint (`provider.only` with
 `allow_fallbacks: false`), so every call either reaches its pin or fails loudly. It includes agent
-instructions, a Python CLI, multi-turn threads, local crop and resize helpers, per-call cost records,
-and offline tests. It does not generate images or send native video; sample frames first.
+instructions, a Python CLI, multi-turn threads, local crop/resize/rotation/grid helpers, per-call
+cost records, and offline tests. It does not generate images or send native video; sample frames
+first.
 
 ## Credentials
 
@@ -13,8 +14,10 @@ Populate `OR_API_KEY` with an inference key from
 account-level credit and daily usage; the tool never creates, edits or deletes keys.
 
 The CLI checks `.env` in the working directory, the owning project root (when installed at
-`<project>/skills/vision_skill`), `/workspace/.env` and the skill directory, then falls back to
-`OR_API_KEY` and `OR_MGMNT_KEY` in the environment. `--env-file` selects an explicit file.
+`<project>/skills/vision_skill`), `/workspace/.env` and the skill directory in priority order,
+merging keys across existing `.env` files so an unrelated `.env` without `OR_API_KEY` does not hide
+the skill's credentials. Environment variables `OR_API_KEY` and `OR_MGMNT_KEY` serve as fallback.
+`--env-file` selects an explicit file.
 
 Pillow is required. `rawpy` (camera raw), `pillow-heif` (HEIC) and `ffmpeg` (video frames) are
 optional extensions used only when those inputs appear.
@@ -25,6 +28,7 @@ optional extensions used only when those inputs appear.
 python3 skills/vision_skill/scripts/vision.py status
 python3 skills/vision_skill/scripts/vision.py models
 python3 skills/vision_skill/scripts/vision.py prep photo.jpg
+python3 skills/vision_skill/scripts/vision.py prep photo.jpg --grid 10 --out /tmp/pq_scratch/grid
 python3 skills/vision_skill/scripts/vision.py ask --thread inspect --model openai/gpt-6.1-terra \
   --effort low --image photo.jpg \
   --prompt "Describe the visible objects and note anything uncertain."
@@ -38,8 +42,8 @@ Commands: `status`, `models`, `probe`, `info`, `prep`, `ask`, `panel`, `threads`
 `panel` and `batch` accept `--max-spend` and stop starting new calls once spend reaches that limit.
 
 For an agent, start with [SKILL.md](SKILL.md). [models](references/models.md) covers pins, live
-prices and measured accuracy, [prompting](references/prompting.md) covers prompt craft and
-coordinates, [workflow](references/workflow.md) covers multi-round investigations, and
+prices and capabilities, [prompting](references/prompting.md) covers prompt craft and coordinates,
+[workflow](references/workflow.md) covers multi-round investigations, and
 [recipes](references/recipes.md) holds worked examples.
 
 ## Scratch state
@@ -67,9 +71,11 @@ timeout or 5xx stay as evidence and do not block later calls.
 
 ## Privacy and image behavior
 
-Uploads apply EXIF orientation, convert embedded color profiles to sRGB, flatten transparency onto
-white, strip metadata, re-encode JPEGs at `quality=92`, and send PNG, WebP and still GIF inputs
-losslessly as PNG. `prep` writes PNG for lossless sources and JPEG otherwise, and refuses to
+Uploads apply EXIF orientation, scale 16-bit integer and float inputs cleanly without clipping to
+white, convert embedded color profiles to sRGB (falling back safely on damaged profiles), flatten
+transparency onto white, strip metadata, re-encode JPEGs at `quality=92`, and send PNG, WebP and
+still GIF inputs losslessly as PNG. `prep` writes PNG for lossless sources and JPEG otherwise,
+supports `--rotate {0,90,180,270}` and `--grid [N]` fractional coordinate overlays, and refuses to
 overwrite. Stripped metadata does not hide visible faces, addresses or text.
 
 ## Tests
@@ -78,7 +84,9 @@ overwrite. Stripped metadata does not hide visible faces, addresses or text.
 python3 skills/vision_skill/tests/test_skill.py
 ```
 
-Fourteen offline tests cover JSON extraction, cost formatting, token budgets, `prep` formats and
-manifests, thread snapshot reuse, batch resume accounting, and completion handling. The tests require
-no network access or credentials, and no test images ship with the skill. Licensed under
+Twenty-six offline tests cover JSON extraction, cost formatting, token budgets, model allow-list
+resolution, `.env` merging, endpoint cache invalidation, `prep` formats/rotation/grids/manifests,
+16-bit and ICC normalization, thread snapshot reuse and deletion safety, probe error exit, pending
+marker concurrency, batch resume accounting, and completion/error handling. The tests require no
+network access or credentials, and no test images ship with the skill. Licensed under
 [Apache-2.0](LICENSE).

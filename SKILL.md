@@ -1,6 +1,6 @@
 ---
 name: vision
-description: Use OpenRouter vision models to identify or locate objects, discuss color and design, read text and plots, compare images against each other or against candidate map imagery, hold multi-turn visual conversations with follow-up prompts and crops, assess image quality, or inspect sampled video frames. Includes local image preparation, an allow-list pinned to provider flex endpoints, multi-turn scratch threads, a paid endpoint probe, and per-call cost records.
+description: Use OpenRouter vision models to identify or locate objects, discuss color and design, read text and plots, compare images against each other or against candidate map imagery, hold multi-turn visual conversations with follow-up prompts and crops, assess image quality, or inspect sampled video frames. Includes local image preparation (crops, rotation, coordinate grids), an allow-list pinned to explicit provider endpoints, multi-turn scratch threads, a paid endpoint probe, and per-call cost records.
 compatibility: Requires Python 3.10+, Pillow, network access to openrouter.ai and an inference API key. Optional rawpy for camera raw, pillow-heif for HEIC, and ffmpeg for video frame extraction.
 license: Apache-2.0
 metadata:
@@ -24,8 +24,8 @@ and verify consequential claims yourself. Keep conclusions in your normal notes 
 ## Setup and scratch state
 
 Examples use the CLI at `skills/vision_skill/scripts/vision.py`, its path in the project that owns
-it. Inside a sandbox it may be mounted at `/workspace/skills/vision_skill/scripts/vision.py`. A
-`.env` in the project root is found automatically.
+it. Inside a sandbox it may be mounted at `/workspace/skills/vision_skill/scripts/vision.py`. `.env`
+files in the working directory, project root, and skill directory are read in priority order.
 
 State, catalog caches, spend ledgers, prepared derivatives and multi-turn threads live outside the
 workspace at `/tmp/pq_scratch/vision` (fallback `<tempdir>/vision_skill_<uid>`). Override with
@@ -42,16 +42,18 @@ found, the active state directory, active threads and account credits.
 
 ### The `look` tool and the CLI
 
-Harnesses that load this skill offer `look(question, image?, model?, thread?)`, which runs `ask --effort
-low --max-tokens 2000` on the default model and returns the answer text.
+Harnesses that load this skill offer `look(question, image?, model?, thread?, effort?)`, which runs
+`ask` on the default model at `effort="low"` unless overridden and returns the answer text.
 
 - One-shot check: `look(image="/tmp/pq_browse_files/shot.png", question="What price is shown next to the 2-pack?")`
 - Follow-up: pass `thread="checkout"` on the first call, then
   `look(question="Check the fine print below that button", thread="checkout")` without resending the
-  image, optionally with a new crop or `model=` to bring in a stronger reader with full history.
+  image, optionally with a new crop, a stronger `model`, or higher `effort` (`medium` or `high`).
+- Omitting `effort` on follow-up turns keeps the thread's current effort; raising `effort` to
+  `medium` or `high` automatically allocates a 6000-token output budget.
 
-Use `vision.py` in `bash` for custom `--system` prompts, `--effort medium|high`, `--json`/`--schema`
-output, several `--image` inputs in one turn, `prep` crops, `panel` comparisons, `batch` jobs, and
+Use `vision.py` in `bash` for custom `--system` prompts, `--json`/`--schema` output, several
+`--image` inputs in one turn, `prep` crops/grids/rotation, `panel` comparisons, `batch` jobs, and
 `cost`/`spend`/`threads` inspection.
 
 ### Conventions
@@ -92,21 +94,30 @@ python3 skills/vision_skill/scripts/vision.py info photo.jpg
 python3 skills/vision_skill/scripts/vision.py prep photo.jpg
 python3 skills/vision_skill/scripts/vision.py prep photo.jpg --out /tmp/pq_scratch/detail \
   --box 0.62,0.41,1.0,0.61 --name detail --manifest /tmp/pq_scratch/detail.json
+python3 skills/vision_skill/scripts/vision.py prep photo.jpg --out /tmp/pq_scratch/grid \
+  --long-edge 1568 --grid 10 --name gridded
 ```
 
 - `info` reports dimensions and EXIF. EXIF may be missing or wrong.
 - Default `prep` writes `photo_full_1568` and `photo_full_2048`, downsizing only. These are
   convenient starting sizes, not provider limits.
-- `--box` takes `(left, top, right, bottom)` fractions of the EXIF-oriented source, origin top left.
-  The manifest records source size, pixel box, transforms and the written path.
+- `--box` takes `(left, top, right, bottom)` fractions of the EXIF-oriented (and optionally
+  `--rotate`-adjusted) source, origin top left. The manifest records source size, pixel box,
+  transforms and the written path.
+- `--rotate {0,90,180,270}` rotates clockwise after EXIF orientation, before cropping; use it for
+  sideways scans or phone photos with missing EXIF orientation.
+- `--grid [N]` draws an N-by-N fractional coordinate grid (default 10 divisions, labels `0.1`..`0.9`)
+  onto the output derivative. Use a gridded overview when you want tighter bounding boxes or crop
+  coordinates, and keep the unmodified image for color, texture, or fine edge reading.
 - `--format auto` (default) writes PNG for PNG, WebP, GIF, BMP and PPM sources and JPEG otherwise;
   `--format png` keeps plots, screenshots and pixel art lossless.
 - `prep` refuses to overwrite a source or an existing output. Presets `quads`, `bands`, `centre`, and
   `auto` exist, but send only the variants a question needs. Magnification, contrast, and sharpening
   change appearance: disclose the edit and keep an unmodified reference.
-- Uploads apply EXIF orientation, convert an embedded profile to sRGB, flatten transparency onto
-  white, strip metadata, and send JPEG inputs re-encoded at `quality=92` or PNG, WebP and still GIF
-  inputs lossless as PNG. Thread snapshots carry a `.norm.` marker in the filename and are sent
+- Uploads apply EXIF orientation, convert embedded color profiles to sRGB (falling back safely on
+  malformed profiles), scale 16-bit PNGs cleanly without clipping, flatten transparency onto white,
+  strip metadata, and send JPEG inputs re-encoded at `quality=92` or PNG, WebP and still GIF inputs
+  losslessly as PNG. Thread snapshots carry a `.norm.` marker on `.jpg`/`.png` files and are sent
   byte-for-byte, so later turns do not recompress earlier ones.
 
 ### Screenshots from the browser
@@ -151,7 +162,7 @@ python3 skills/vision_skill/scripts/vision.py ask --thread shelf-fit \
   --prompt "Look again at the second hole from the top: countersink or shadow? Give a crop box to test."
 
 # Turn 3: attach a native crop and switch model
-python3 skills/vision_skill/scripts/vision.py ask --thread shelf-fit --model google/gemini-4-argon \
+python3 skills/vision_skill/scripts/vision.py ask --thread shelf-fit --model google/gemini-4-carbon \
   --image /tmp/pq_scratch/hole2_crop.png \
   --prompt "Here is the native crop. Does the rim show a chamfered countersink or flat stamped metal?"
 
@@ -166,8 +177,9 @@ python3 skills/vision_skill/scripts/vision.py threads show shelf-fit
 - `--max-tokens 0` (the default) picks 6000 tokens at `high` and `medium` effort and 2000 otherwise;
   any positive number overrides it. Reasoning tokens count against the cap, and most pinned
   endpoints reject effort `none` with HTTP 400, so `low` is the floor.
-- `--json` asks for and parses one JSON object or array, tolerating a line of lead-in prose.
-  `--schema FILE` requests strict structured output. Empty, refused, truncated or unparseable answers
+- `--json` asks for and parses one JSON object or array, tolerating lead-in prose and preferring
+  fenced JSON blocks. `--schema FILE` requests strict structured output on endpoints that advertise
+  it (`models --json` shows `structured_outputs`). Empty, refused, truncated or unparseable answers
   are saved, charged, exit nonzero, and do not append a broken turn.
 
 For independent opinions that cannot anchor on each other, use a panel. Models run three at a time,
@@ -175,7 +187,7 @@ and `--max-spend` stops starting new calls once panel spend reaches that cap.
 
 ```sh
 python3 skills/vision_skill/scripts/vision.py panel \
-  --models google/gemini-4-argon,google/gemini-4-neon \
+  --models google/gemini-4-carbon,openai/gpt-6.3-astra \
   --image /tmp/pq_scratch/photo_full_2048.jpg --prompt-file /tmp/pq_scratch/prompt.txt --tag comparison
 ```
 
@@ -194,7 +206,7 @@ python3 skills/vision_skill/scripts/vision.py batch /tmp/pq_scratch/tasks.json -
 
 ```json
 [
-  {"tag": "chart-a", "model": "google/gemini-3.8-flash",
+  {"tag": "chart-a", "model": "meta/muse-ember-1.1",
    "images": ["chart-a.png"], "prompt": "List axis labels and units as JSON.",
    "effort": "low", "max_tokens": 1200, "json": true}
 ]
@@ -216,11 +228,12 @@ python3 skills/vision_skill/scripts/vision.py models --refresh
 python3 skills/vision_skill/scripts/vision.py probe
 ```
 
-`models` prints each pin, whether it is listed, the provider's `health` flag, and live per-million
-token prices; `models --refresh` bypasses the six-hour cache. It warns when a pin is missing, when a
-lookup fails, and when a provider reports nonzero health. `probe` makes one tiny paid call per model
-with a synthetic card. See [references/models.md](references/models.md) for model recommendations,
-measured accuracy, and costs.
+`models` prints each pin, whether it is listed, the provider's `health` flag, live per-million
+token prices, and image input support; `models --refresh` bypasses the six-hour cache. It warns
+when a pin is missing, when a lookup fails, when a provider reports nonzero health, and when a
+model lacks image input. `probe` runs one tiny paid call per model concurrently with a synthetic
+card and exits nonzero if any model fails. See [references/models.md](references/models.md) for the
+allow-list, pins, and costs.
 
 ## Safety, errors, reporting
 
@@ -235,9 +248,10 @@ measured accuracy, and costs.
 
 ## Tests
 
-`python3 tests/test_skill.py` runs offline unit tests for JSON extraction, cost formatting, token
-budgets, `prep` formats and manifests, thread snapshot reuse, resume accounting and completion
-handling. They make no network calls and cost nothing.
+`python3 skills/vision_skill/tests/test_skill.py` runs offline unit tests covering JSON extraction,
+cost formatting, token budgets, `prep` formats/rotation/grids/manifests, 16-bit and ICC image
+normalization, `.env` resolution, endpoint cache invalidation, thread snapshot reuse, resume
+accounting, and completion/error handling. They make no network calls and cost nothing.
 
 Reasoning effort changes cost more than model choice does. `low` covers inventory and reading;
 reserve `high` for geometry, and give it 6000 or more tokens.

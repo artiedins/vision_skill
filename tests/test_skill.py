@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import argparse
+import io
 import json
 import sys
 import tempfile
@@ -12,7 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from PIL import Image
 
 import vision
-from vlib import config, images, ledger, runs
+from vlib import client, config, images, ledger, runs
 
 
 class JsonExtraction(unittest.TestCase):
@@ -22,6 +24,10 @@ class JsonExtraction(unittest.TestCase):
 
     def test_fenced_block(self):
         self.assertEqual(runs.extract_json('```json\n{"a": 2}\n```'), {"a": 2})
+
+    def test_fenced_block_beats_bracketed_lead_in_prose(self):
+        text = 'Reference [1] has [illegible] text:\n```json\n{"ok": true, "n": 7}\n```'
+        self.assertEqual(runs.extract_json(text), {"ok": True, "n": 7})
 
     def test_lead_in_prose(self):
         self.assertEqual(runs.extract_json('Here is the JSON:\n{"a": 3}\nAnything else?'), {"a": 3})
@@ -49,7 +55,33 @@ class TokenBudget(unittest.TestCase):
         self.assertEqual(vision.resolve_tokens("high", 1200), 1200)
 
 
-class Prep(unittest.TestCase):
+class ConfigAndModels(unittest.TestCase):
+    def test_allow_list_pins_and_short_names(self):
+        self.assertTrue(all(not m.slug.startswith("anthropic/") for m in config.ALLOWED))
+        defaults = [m.slug for m in config.ALLOWED if m.default_look]
+        self.assertEqual(defaults, ["openai/gpt-6.1-terra"])
+        self.assertEqual(config.BY_SLUG[config.resolve_model("gemini-4-carbon")].endpoint, "google-ai-studio/flex")
+        self.assertEqual(config.BY_SLUG[config.resolve_model("gemini-helium")].endpoint, "google-ai-studio/flex")
+        self.assertEqual(config.BY_SLUG[config.resolve_model("gemini-4-argon")].endpoint, "google-vertex/global")
+        self.assertEqual(config.BY_SLUG[config.resolve_model("gpt-6.3-astra")].endpoint, "amazon-bedrock/global")
+        self.assertEqual(config.BY_SLUG[config.resolve_model("gpt-6.2-sol")].endpoint, "amazon-bedrock/global")
+        self.assertEqual(config.BY_SLUG[config.resolve_model("muse-ember-1.1")].endpoint, "google-vertex/global")
+
+    def test_env_merges_when_first_file_lacks_key(self):
+        tmp = Path(tempfile.mkdtemp(prefix="vision_test_"))
+        first = tmp / "first.env"
+        second = tmp / "second.env"
+        first.write_text("UNRELATED=1\n", encoding="utf-8")
+        second.write_text("OR_API_KEY=sk-from-second\nOR_MGMNT_KEY=sk-mgmnt\n", encoding="utf-8")
+        with mock.patch.object(config, "_env_candidates", return_value=[first, second]):
+            with mock.patch.dict("os.environ", {}, clear=True):
+                cfg = config.load_config(state_dir=str(tmp / "state"))
+        self.assertEqual(cfg.api_key, "sk-from-second")
+        self.assertEqual(cfg.mgmt_key, "sk-mgmnt")
+        self.assertEqual(cfg.env_file, second)
+
+
+class PrepAndImages(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="vision_test_"))
 
@@ -76,6 +108,67 @@ class Prep(unittest.TestCase):
         results = images.prepare(jpg, self.tmp / "out", images.variant_list("full", long_edge=10), format="png")
         with Image.open(results[0]["path"]) as check:
             self.assertEqual(check.format, "PNG")
+
+    def test_16bit_png_scales_without_clipping_to_white(self):
+        src = self.tmp / "depth16.png"
+        img16 = Image.new("I;16", (16, 16), 32768)
+        img16.save(src)
+        mime, raw = images.upload_bytes(src)
+        self.assertEqual(mime, "image/png")
+        with Image.open(io.BytesIO(raw)) as out:
+            pixel = out.getpixel((8, 8))
+        self.assertEqual(pixel, (128, 128, 128))
+        # Float images in [0, 1] should also scale to 8-bit grayscale instead of clipping.
+        fimg = images._scale_16bit(Image.new("F", (4, 4), 0.5))
+        self.assertEqual(fimg.mode, "L")
+        self.assertEqual(fimg.getpixel((0, 0)), 127)
+
+    def test_corrupt_icc_profile_falls_back_cleanly(self):
+        src = self.tmp / "bad_icc.png"
+        Image.new("RGB", (16, 16), (40, 90, 140)).save(src, icc_profile=b"corrupt-profile-bytes")
+        mime, raw = images.upload_bytes(src)
+        self.assertEqual(mime, "image/png")
+        with Image.open(io.BytesIO(raw)) as out:
+            self.assertEqual(out.getpixel((4, 4)), (40, 90, 140))
+
+    def test_norm_webp_is_not_sent_as_jpeg(self):
+        src = self.tmp / "shot.norm.webp"
+        Image.new("RGB", (20, 20), (10, 20, 30)).save(src, "WEBP")
+        mime, raw = images.upload_bytes(src)
+        self.assertEqual(mime, "image/png")
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_rotate_and_grid_prep(self):
+        src = self.tmp / "rect.png"
+        Image.new("RGB", (160, 80), (240, 240, 240)).save(src)
+        variants = images.variant_list("full", rotate=90, grid=10, name="rg")
+        results = images.prepare(src, self.tmp / "out", variants)
+        self.assertEqual(results[0]["width"], 80)
+        self.assertEqual(results[0]["height"], 160)
+        self.assertEqual(results[0]["source_size"], [80, 160])
+        self.assertEqual(results[0]["transform"]["rotate"], 90)
+        self.assertEqual(results[0]["transform"]["grid"], 10)
+        with Image.open(results[0]["path"]) as out:
+            # Grid lines at 0.5*width (x=40) should alter the uniform background.
+            self.assertNotEqual(out.getpixel((40, 80)), (240, 240, 240))
+
+
+class ClientCache(unittest.TestCase):
+    def test_endpoints_cache_refreshes_when_new_slug_missing(self):
+        tmp = Path(tempfile.mkdtemp(prefix="vision_test_"))
+        cfg = config.Config(api_key="test", state_dir=tmp)
+        ledger.write_json(tmp / "endpoints.json", {"fetched_at": 10**12, "by_model": {"openai/gpt-6.1-terra": {}}})
+        fetched = []
+
+        def fake_request(url, key="", **kwargs):
+            fetched.append(url)
+            return {"data": {"architecture": {"input_modalities": ["image", "text"]}, "endpoints": []}}
+
+        with mock.patch.object(client, "request_json", side_effect=fake_request):
+            by_model, failures = client.endpoints(cfg)
+        self.assertEqual(len(fetched), len(config.ALLOWED))
+        self.assertEqual(failures, [])
+        self.assertEqual(set(by_model), set(config.BY_SLUG))
 
 
 class ThreadSnapshots(unittest.TestCase):
@@ -121,8 +214,17 @@ class Completion(unittest.TestCase):
         with mock.patch.object(vision.client, "chat", return_value=body):
             return vision.do_call(cfg, request, quiet=True)
 
-    def request(self, cfg, json_mode=False):
-        return vision.Request(model="google/gemini-4-neon", prompt="What number?", image_paths=[self.image(cfg)], effort="low", max_tokens=500, tag="unit", json_mode=json_mode)
+    def request(self, cfg, json_mode=False, thread=None):
+        return vision.Request(
+            model="google/gemini-4-neon",
+            prompt="What number?",
+            image_paths=[self.image(cfg)],
+            effort="low",
+            max_tokens=500,
+            tag="unit",
+            json_mode=json_mode,
+            thread=thread,
+        )
 
     def test_missing_finish_reason_with_an_answer_succeeds(self):
         cfg = self.cfg()
@@ -142,6 +244,75 @@ class Completion(unittest.TestCase):
         cfg = self.cfg()
         result = self.call(cfg, self.body('Sure:\n{"n": 42}', "stop"), self.request(cfg, json_mode=True))
         self.assertEqual(result["parsed"], {"n": 42})
+
+    def test_in_body_api_error_surfaces_in_failure(self):
+        cfg = self.cfg()
+        body = {"error": {"message": "provider throttled", "code": 503}, "usage": {"cost": 0.0}}
+        with self.assertRaises(ValueError) as ctx:
+            self.call(cfg, body, self.request(cfg))
+        self.assertIn("provider throttled", str(ctx.exception))
+
+    def test_thread_snapshot_survives_source_deletion_during_call(self):
+        cfg = self.cfg()
+        img_path = Path(self.image(cfg))
+        _, expected_bytes = images.upload_bytes(img_path)
+        args = argparse.Namespace(
+            model="google/gemini-4-neon",
+            prompt="What number?",
+            prompt_file=None,
+            system=None,
+            image=[str(img_path)],
+            effort="low",
+            max_tokens=500,
+            temperature=0.0,
+            json=False,
+            schema=None,
+            tag="unit",
+            thread="race",
+            continue_last=False,
+            reset_thread=False,
+            resume=False,
+            redo=False,
+            out=None,
+            quiet=True,
+        )
+
+        def chat_and_delete(cfg_arg, payload):
+            img_path.unlink()
+            return self.body("42", "stop")
+
+        with mock.patch.object(vision.client, "chat", side_effect=chat_and_delete):
+            vision.cmd_ask(cfg, args)
+        thread = runs.load_thread(cfg, "race")
+        snap = runs.resolve_saved_path(thread["turns"][0]["snapshot_images"][0], cfg)
+        self.assertEqual(snap.read_bytes(), expected_bytes)
+
+
+class ProbeAndLedger(unittest.TestCase):
+    def test_probe_exits_nonzero_on_failure(self):
+        cfg = config.Config(api_key="test", state_dir=Path(tempfile.mkdtemp(prefix="vision_test_")))
+        args = argparse.Namespace(models="openai/gpt-6.1-terra", effort="low", max_tokens=200, workers=1, json=False)
+        with mock.patch.object(vision, "do_call", side_effect=ValueError("bad pin")):
+            with self.assertRaises(ValueError) as ctx:
+                vision.cmd_probe(cfg, args)
+        self.assertIn("1 of 1 probe calls failed", str(ctx.exception))
+
+    def test_pending_ignores_vanished_file(self):
+        cfg = config.Config(api_key="test", state_dir=Path(tempfile.mkdtemp(prefix="vision_test_")))
+        p1 = ledger.pending_path(cfg, "req-1")
+        p2 = ledger.pending_path(cfg, "req-2")
+        ledger.write_json(p1, {"id": "req-1"})
+        ledger.write_json(p2, {"id": "req-2"})
+        real_read_text = Path.read_text
+
+        def flaky_read(self_path, *args, **kwargs):
+            if self_path.name == "req-1.json":
+                raise FileNotFoundError(self_path)
+            return real_read_text(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", flaky_read):
+            items = ledger.pending(cfg)
+        self.assertEqual(items, [{"id": "req-2"}])
 
 
 class BatchAccounting(unittest.TestCase):

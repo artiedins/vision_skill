@@ -7,8 +7,8 @@ debugging a visual artifact, choosing between candidates, or measuring what the 
 
 1. **Same conversation** (`--thread NAME` or `look(..., thread=NAME)`): iterate on one image or
    design. Ask for an inventory, challenge a claim ("look closely at row 3: is that 8 or 3?"), attach
-   a native crop on the next turn, or switch `--model` to have a stronger reader review the earlier
-   reading with full context.
+   a native crop on the next turn, raise `effort`, or switch `--model` to have a stronger reader
+   review the earlier reading with full context.
 2. **Independent calls** (`ask` without `--thread`, or `panel`): get a second opinion that the first
    model's answer cannot anchor. When two independent answers disagree, settle the disagreement in
    pixels or with a decisive crop rather than with a third opinion.
@@ -32,7 +32,8 @@ set there and use the models to describe the frame and test candidates, not to i
 1. **Frame the problem with facts the model cannot see**: date, local time, device, field of view,
    sun position, measured percentages of sky and ground, known scale references, and which of those
    are measured rather than assumed.
-2. **Ask for an inventory with coordinates**, as fractions of the named image.
+2. **Ask for an inventory with coordinates**, as fractions of the named image (use `prep --grid 10`
+   on an overview when precise crop boxes matter).
 3. **Challenge the answer and ask for its falsifier**, then test that falsifier.
 4. **Crop from the original at native resolution** into `/tmp/pq_scratch/` using the regions from
    round 2, and attach the crop on the follow-up turn. If the detail is not in the pixels, "not

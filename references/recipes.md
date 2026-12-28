@@ -85,8 +85,15 @@ Suggest one detail crop that would help distinguish them.
 
 ```sh
 python3 skills/vision_skill/scripts/vision.py batch /tmp/pq_scratch/tasks.json --json \
-  --out /tmp/pq_scratch/quality.json --max-spend 0.50
+  --out /tmp/pq_scratch/quality.json --workers 3 --max-spend 0.50
 ```
+
+### Contact-sheet visual triage
+
+When screening 4 to 12 candidate downloads, renders, or sampled frames for obvious defects
+(blur, watermarks, bad crops, wrong subject), stitch them locally into one labeled grid image (for
+example 3x3 with bold cell IDs `A1`..`C3`) and screen all candidates in one low-effort call before
+spending per-image calls on the shortlist.
 
 ## 6. Plots, tables and screenshots
 
@@ -168,3 +175,65 @@ Images 2-6 are candidate sites, each rendered from map imagery with north up unl
 For each candidate: list the features that match Image 1, the features that contradict it, and name
 the single observation that rules it out. If none match, name the feature no candidate explains.
 ```
+
+## 11. Locate, verify blind, and refine (region verification)
+
+Use this closed-loop pattern whenever a bounding box or region extraction matters: document
+callouts, invoice or receipt fields, instrument displays, defect annotations, map parcels, or
+chart/UI callouts. Keep ordinary one-shot `look` calls simple when exact bounds do not matter.
+
+1. **Locate with context and anchors.** Prepare a gridded overview (`prep scan.jpg --long-edge 1568 --grid 10 --out /tmp/pq_scratch/grid --json`) and ask for required start/end anchors plus fractional `[left, top, right, bottom]` bounds at `--effort low --max-tokens 0`. Validate IDs, ordered edges, and `[0, 1]` range locally. If you run two models (for example `google/gemini-4-carbon` and `openai/gpt-6.1-terra`), inspect divergent boxes (such as IoU below ~0.72), but do not treat high overlap as proof of completeness.
+
+```text
+Image 1 has a 0.1-step coordinate grid along all four edges (origin top-left).
+Locate <target description and required fields/landmarks>.
+Return JSON with: id, anchor_start (first visible word or landmark), anchor_end (last/rightmost
+visible word or landmark), and box [left, top, right, bottom] in 0-1 fractions of Image 1.
+```
+
+2. **Generate paired views from one box.** Use `--preset verify` so the context overlay and the native-resolution blind crop share one exact pixel rounding rule and manifest:
+
+```sh
+python3 skills/vision_skill/scripts/vision.py prep scan.jpg \
+  --preset verify --box 0.08,0.42,0.89,0.54 --name item1 \
+  --out /tmp/pq_scratch/verify --json
+```
+
+3. **Verify blind in a fresh call.** Send only `<stem>_item1_isolated.png` to a standalone `ask --json` (or unthreaded `look`) without the finder's thread, prior answer, or expected label.
+
+Text/form blind check:
+```text
+Transcribe only what is visible inside the red frame. Preserve line breaks. Mark unreadable
+characters [illegible]; do not complete cut words from context. Return JSON:
+{"transcription": "...", "clipped_edges": [], "clip_details": "", "extra_unrelated": ""}
+Distinguish clipped target characters from table rules or fragments of neighboring entries.
+```
+
+Non-text object/defect/UI blind check:
+```text
+Describe only what is visible inside the red frame without guessing what lies outside. Return JSON:
+{"visible_content": "...", "clipped_edges": [], "clip_details": "", "extra_unrelated": ""}
+Note which target edges touch or are cut off by the frame.
+```
+
+4. **Compare outside the reader.** Check the blind output against your required anchors locally. Missing columns or whole omitted rows can produce empty `clipped_edges`. A reading ambiguity alone calls for a stronger reader or source check rather than a wider box. If the source scan itself ends mid-entry, mark the region source-limited.
+
+5. **Refine on the overlay, then re-verify blind.** Only for boxes that clipped or missed an anchor, send `<stem>_item1_overlay.jpg` with the target description, current fractions, and exact blind feedback:
+
+```text
+Image 1 shows the current red box [left, top, right, bottom] on a 0.1-step grid.
+An independent blind check of the isolated crop reported: <blind transcription and clip_details>.
+Which edge(s) should move to capture <required anchors> cleanly without unrelated neighbors?
+Return JSON: {"box": [left, top, right, bottom], "reason": "..."}
+```
+
+Regenerate with `prep --preset verify` and run a fresh blind check. Cap refinement at one correction plus one targeted nudge, then stop for human review. If rendered in a UI or figure, inspect display-size borders separately so inward strokes do not collide with tight text.
+
+### Cross-domain checklist
+
+| Task | What to check blind | What still needs context or measurement |
+| --- | --- | --- |
+| Invoice, receipt, or meter display | Read digits, sign, decimal, and unit without suggesting a value. | Confirm field label, row alignment, and arithmetic on the full page. |
+| Chart, map, or wiring diagram | Read a tick label, symbol, or endpoint in isolation. | Trace series lines, legend, or connectors on a wider view. |
+| Product or defect annotation | Describe visible parts and frame-touching edges without naming a suspected defect. | Use surrounding pixels to distinguish cropping from occlusion. |
+| UI and report figures | Check `visible`/`partial`/`not captured`, legible labels, and collisions. | Verify viewport coverage and DOM/figure bounding-box geometry directly. |

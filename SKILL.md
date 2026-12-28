@@ -12,14 +12,24 @@ metadata:
 This skill sends images to OpenRouter-hosted multimodal models and records what each answer cost. It
 does not generate images.
 
-Send an overview first, then follow up in the same conversation (`--thread` or `look(..., thread=...)`)
-when you want to challenge an answer, ask from a different angle, attach a detail crop from the
-oriented original, or bring in a stronger model. Upscaling cannot recover detail that was never in
-the file.
+Send an overview first, then **iterate in a thread; verify in a fresh call**. Stay in the same
+conversation (`--thread` or `look(..., thread=...)`) when you want to challenge an answer, refine
+from a different angle, attach a detail crop with full context, or bring in a stronger model. Open
+a fresh standalone call (`ask` without `--thread`, or unthreaded `look`) without the expected answer
+when verifying a proposed region or consequential reading, so earlier claims cannot bias the check.
+Upscaling cannot recover detail that was never in the file.
+
+Reference guides: [workflow](references/workflow.md) (multi-round and blind verification loops),
+[recipes](references/recipes.md) (worked prompts and cross-domain patterns),
+[prompting](references/prompting.md) (coordinates, anchors and what to withhold), and
+[models](references/models.md) (pins, prices and empirical notes).
 
 Answers are evidence. Ask for numbers you can check, supply the measured facts a model cannot see,
 and verify consequential claims yourself. Keep conclusions in your normal notes and deliverables
 (`NOTES.md`, `task_report/report.md`), not in `vision_runs/` directories inside the workspace.
+Keep this skill's docs, examples and tests generic: no project names, people or private records.
+When you improve the skill after a task, write neutral examples and leave task specifics in the
+project notes.
 
 ## Setup and scratch state
 
@@ -96,24 +106,39 @@ python3 skills/vision_skill/scripts/vision.py prep photo.jpg --out /tmp/pq_scrat
   --box 0.62,0.41,1.0,0.61 --name detail --manifest /tmp/pq_scratch/detail.json
 python3 skills/vision_skill/scripts/vision.py prep photo.jpg --out /tmp/pq_scratch/grid \
   --long-edge 1568 --grid 10 --name gridded
+python3 skills/vision_skill/scripts/vision.py prep photo.jpg --out /tmp/pq_scratch/check \
+  --preset verify --box 0.62,0.41,0.95,0.61 --name item1 --json
 ```
 
 - `info` reports dimensions and EXIF. EXIF may be missing or wrong.
-- Default `prep` writes `photo_full_1568` and `photo_full_2048`, downsizing only. These are
-  convenient starting sizes, not provider limits.
+- `--out` takes a destination **directory** (not an image filename) and refuses to overwrite a source
+  or an existing output. Default `prep` writes `photo_full_1568` and `photo_full_2048`, downsizing
+  only. These are convenient starting sizes, not provider limits.
 - `--box` takes `(left, top, right, bottom)` fractions of the EXIF-oriented (and optionally
   `--rotate`-adjusted) source, origin top left. The manifest records source size, pixel box,
   transforms and the written path.
+- `--isolate` (with `--box`, optional `--pad` default `28` px) places the native-resolution crop on
+  a neutral gray border with a 2 px red frame strictly outside the cropped pixels, written
+  losslessly as PNG under `--format auto`. Use this for blind region verification. It refuses
+  `--grid`, `--long-edge`, `--scale`, `--contrast`, `--sharpen` and `--max-long-edge` so the
+  isolated pixels stay exactly the cropped source pixels.
+- `--draw-box L,T,R,B[:label]` (repeatable) draws outward boxes and optional badges onto a full or
+  gridded overview using the same pixel rounding rule as `--box`.
+- `--preset verify` (with `--box`) emits paired `overlay` (gridded 1568 px context view with the
+  outward box) and `isolated` (native-resolution framed PNG) views from one box and one manifest.
+  Pass `--long-edge` or `--grid` to size or re-divide the overlay; the isolated view ignores them,
+  and conflicting `--isolate`, `--draw-box`, `--scale`, `--contrast`, `--sharpen` or
+  `--max-long-edge` flags are rejected rather than silently applied.
 - `--rotate {0,90,180,270}` rotates clockwise after EXIF orientation, before cropping; use it for
   sideways scans or phone photos with missing EXIF orientation.
-- `--grid [N]` draws an N-by-N fractional coordinate grid (default 10 divisions, labels `0.1`..`0.9`)
-  onto the output derivative. Use a gridded overview when you want tighter bounding boxes or crop
-  coordinates, and keep the unmodified image for color, texture, or fine edge reading.
-- `--format auto` (default) writes PNG for PNG, WebP, GIF, BMP and PPM sources and JPEG otherwise;
-  `--format png` keeps plots, screenshots and pixel art lossless.
-- `prep` refuses to overwrite a source or an existing output. Presets `quads`, `bands`, `centre`, and
-  `auto` exist, but send only the variants a question needs. Magnification, contrast, and sharpening
-  change appearance: disclose the edit and keep an unmodified reference.
+- `--grid [N]` draws an N-by-N fractional coordinate grid (default 10 divisions, labels `0.1`..`0.9`
+  along all four edges) onto the output derivative. Use a gridded overview as a ruler for crop boxes
+  or refinement, and keep the unmodified image for color, texture, or fine edge reading.
+- `--format auto` (default) writes PNG for PNG, WebP, GIF, BMP, PPM sources and `--isolate` crops,
+  and JPEG otherwise; `--format png` keeps plots, screenshots and pixel art lossless.
+- Presets `quads`, `bands`, `centre`, and `auto` also exist, but send only the variants a question
+  needs. Magnification, contrast, and sharpening change appearance: disclose the edit and keep an
+  unmodified reference.
 - Uploads apply EXIF orientation, convert embedded color profiles to sRGB (falling back safely on
   malformed profiles), scale 16-bit PNGs cleanly without clipping, flatten transparency onto white,
   strip metadata, and send JPEG inputs re-encoded at `quality=92` or PNG, WebP and still GIF inputs
@@ -135,7 +160,9 @@ return shot;
 `screenshotWithLabels({ path: files.path("labelled.png") })` writes the same screenshot with element
 labels, which is the cheap way to ask "which control do I press". A screenshot shows what the page
 looked like at that moment; confirm a price or a name against the DOM when it matters. A one-color
-capture means the screenshot failed, so read the page as text instead of retrying.
+capture means the screenshot failed, so read the page as text instead of retrying. Before issuing a
+visual pass on a UI screenshot, check whether the intended region is `visible`, `partial`, or
+`not captured`; a clipped or mis-scrolled capture cannot clear elements outside the viewport.
 
 ## Ask, converse, compare
 
@@ -175,15 +202,19 @@ python3 skills/vision_skill/scripts/vision.py threads show shelf-fit
 - `--prompt-file FILE` or `--prompt -` reads a file or stdin. `--system` sets or updates the system
   prompt, persisted across turns.
 - `--max-tokens 0` (the default) picks 6000 tokens at `high` and `medium` effort and 2000 otherwise;
-  any positive number overrides it. Reasoning tokens count against the cap, and most pinned
+  any positive number overrides it. `look` defaults to `effort="low"`, while standalone `ask`,
+  `panel`, and `batch` default to `effort="high"` unless `--effort` is passed (pass `--effort low`
+  for routine document reading and triage). Reasoning tokens count against `--max-tokens`, and
+  explicit caps below 4000 at `medium` or `high` effort print a truncation warning. Most pinned
   endpoints reject effort `none` with HTTP 400, so `low` is the floor.
 - `--json` asks for and parses one JSON object or array, tolerating lead-in prose and preferring
   fenced JSON blocks. `--schema FILE` requests strict structured output on endpoints that advertise
   it (`models --json` shows `structured_outputs`). Empty, refused, truncated or unparseable answers
   are saved, charged, exit nonzero, and do not append a broken turn.
 
-For independent opinions that cannot anchor on each other, use a panel. Models run three at a time,
-and `--max-spend` stops starting new calls once panel spend reaches that cap.
+For independent opinions that cannot anchor on each other, use a panel. Models run `--workers` at a
+time (default 3), image paths are preflighted before paid work, and `--max-spend` is checked between
+parallel worker groups (counting billed failed calls as well as completed ones).
 
 ```sh
 python3 skills/vision_skill/scripts/vision.py panel \
@@ -201,7 +232,7 @@ Prompt craft, coordinate conventions and the habits that make an answer checkabl
 
 ```sh
 python3 skills/vision_skill/scripts/vision.py batch /tmp/pq_scratch/tasks.json --json \
-  --out /tmp/pq_scratch/results.json --max-spend 1.50
+  --out /tmp/pq_scratch/results.json --workers 3 --max-spend 1.50
 ```
 
 ```json
@@ -212,10 +243,13 @@ python3 skills/vision_skill/scripts/vision.py batch /tmp/pq_scratch/tasks.json -
 ]
 ```
 
-Paths inside the task file are relative to that file, not the shell directory. Resume skips only an
-identical successful request in the active state directory, hashed from model, ordered normalized
-image bytes, prompt, schema and generation settings; `--redo` deliberately pays again. The closing
-line separates newly recorded calls from resumed ones, because only the new ones cost money now.
+Paths inside the task file are relative to that file, not the shell directory, and are preflighted
+before the first paid call. `batch` defaults to `--workers 1` (serial); raise `--workers` for
+faster independent passes, noting that `--max-spend` is checked between worker chunks. Resume skips
+only an identical successful request in the active state directory, hashed from model, ordered
+normalized image bytes, prompt, schema and generation settings; `--redo` deliberately pays again (a
+cache hit is not a second independent opinion). The closing line separates completed, newly recorded
+(including billed failed calls), resumed, failed, not-attempted, and unknown-cost rows.
 
 ## Model choice
 
@@ -249,9 +283,12 @@ allow-list, pins, and costs.
 ## Tests
 
 `python3 skills/vision_skill/tests/test_skill.py` runs offline unit tests covering JSON extraction,
-cost formatting, token budgets, `prep` formats/rotation/grids/manifests, 16-bit and ICC image
-normalization, `.env` resolution, endpoint cache invalidation, thread snapshot reuse, resume
-accounting, and completion/error handling. They make no network calls and cost nothing.
+cost formatting, token budgets and small-cap warnings, `prep` formats/rotation/four-edge grids,
+`--isolate`, `--draw-box`, `--preset verify`, isolate/verify flag guards, `--out` guards,
+manifests, 16-bit and ICC image
+normalization, `.env` resolution, endpoint cache invalidation, thread snapshot reuse, preflight
+path checks, `batch --workers`, failed-call spend accounting, and completion/error handling. They
+make no network calls and cost nothing.
 
 Reasoning effort changes cost more than model choice does. `low` covers inventory and reading;
 reserve `high` for geometry, and give it 6000 or more tokens.

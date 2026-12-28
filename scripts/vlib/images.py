@@ -12,6 +12,10 @@ from . import ledger
 RAW_SUFFIXES = (".arw", ".dng", ".cr2", ".nef", ".raf", ".rw2", ".orf", ".srw", ".pef")
 PILLOW_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ppm")
 ROTATE_ANGLES = (0, 90, 180, 270)
+ISOLATE_BG = (229, 229, 229)
+ISOLATE_FRAME_COLOR = (220, 30, 30)
+ISOLATE_FRAME_WIDTH = 2
+BOX_COLORS = ((220, 30, 30), (20, 95, 220), (16, 150, 60), (190, 30, 170), (225, 120, 10))
 
 
 @dataclass
@@ -25,6 +29,9 @@ class Variant:
     quality: int = 90
     rotate: int = 0
     grid: int = 0
+    isolate: bool = False
+    pad: int = 28
+    draw_boxes: tuple = ()
 
 
 PRESETS = {
@@ -288,6 +295,8 @@ def draw_grid(image, divisions):
     draw = ImageDraw.Draw(overlay)
     line_w = max(1, round(max(width, height) / 1000))
     font_size = max(12, min(28, round(min(width, height) / 42)))
+    show_bottom = height >= font_size * 4
+    show_right = width >= font_size * 6
     for i in range(1, divisions):
         frac = i / divisions
         label = f"{frac:.2f}".rstrip("0").rstrip(".")
@@ -303,17 +312,88 @@ def draw_grid(image, divisions):
         tb = draw.textbbox((tx, 3), label, font_size=font_size)
         draw.rectangle([tb[0] - 2, tb[1] - 1, tb[2] + 2, tb[3] + 1], fill=(255, 255, 255, 195))
         draw.text((tx, 3), label, fill=(10, 10, 10, 240), font_size=font_size)
+        # Bottom edge X label
+        if show_bottom:
+            by = max(2, height - (tb[3] - tb[1]) - 4)
+            bb = draw.textbbox((tx, by), label, font_size=font_size)
+            draw.rectangle([bb[0] - 2, bb[1] - 1, bb[2] + 2, bb[3] + 1], fill=(255, 255, 255, 195))
+            draw.text((tx, by), label, fill=(10, 10, 10, 240), font_size=font_size)
         # Left edge Y label
         ty = min(max(2, y + 3), max(2, height - font_size - 4))
         lb = draw.textbbox((4, ty), label, font_size=font_size)
         draw.rectangle([lb[0] - 2, lb[1] - 1, lb[2] + 2, lb[3] + 1], fill=(255, 255, 255, 195))
         draw.text((4, ty), label, fill=(10, 10, 10, 240), font_size=font_size)
+        # Right edge Y label
+        if show_right:
+            rx = max(2, width - (lb[2] - lb[0]) - 5)
+            rb = draw.textbbox((rx, ty), label, font_size=font_size)
+            draw.rectangle([rb[0] - 2, rb[1] - 1, rb[2] + 2, rb[3] + 1], fill=(255, 255, 255, 195))
+            draw.text((rx, ty), label, fill=(10, 10, 10, 240), font_size=font_size)
     return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def check_isolate_native(isolate, grid=0, long_edge=0, scale=1.0, contrast=1.0, sharpen=1.0):
+    # Blind verification needs the exact cropped pixels; tags or resampling would change
+    # what the second reader sees while the manifest still reports the source box.
+    if isolate and (grid or long_edge or scale != 1.0 or contrast != 1.0 or sharpen != 1.0):
+        raise ValueError("--isolate keeps native crop pixels; omit --grid, --long-edge, --scale, --contrast and --sharpen")
+
+
+def isolate_crop(cropped, pad=28):
+    # Place the native-resolution crop on a neutral border with a frame drawn strictly outside
+    # the cropped pixels so blind verification sees exact interior pixels and no neighboring text.
+    fw = ISOLATE_FRAME_WIDTH
+    if pad < fw or pad > 512:
+        raise ValueError(f"--pad must be between {fw} and 512 pixels")
+    cropped = cropped.convert("RGB")
+    w, h = cropped.size
+    canvas = Image.new("RGB", (w + 2 * pad, h + 2 * pad), ISOLATE_BG)
+    canvas.paste(cropped, (pad, pad))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle(
+        [pad - fw, pad - fw, pad + w + fw - 1, pad + h + fw - 1],
+        outline=ISOLATE_FRAME_COLOR,
+        width=fw,
+    )
+    return canvas
+
+
+def draw_boxes_overlay(image, draw_boxes, base_size):
+    out = image.convert("RGB")
+    draw = ImageDraw.Draw(out)
+    base_w, base_h = base_size
+    sx = out.width / base_w
+    sy = out.height / base_h
+    fw = max(2, round(max(out.width, out.height) / 600))
+    font_size = max(12, min(24, round(min(out.width, out.height) / 48)))
+    for idx, (frac_box, label) in enumerate(draw_boxes):
+        color = BOX_COLORS[idx % len(BOX_COLORS)]
+        bx0, by0, bx1, by1 = crop_box(frac_box, base_w, base_h)
+        x0 = int(bx0 * sx)
+        y0 = int(by0 * sy)
+        x1 = max(x0 + 1, int(bx1 * sx))
+        y1 = max(y0 + 1, int(by1 * sy))
+        # Draw strictly outside the interior pixels [x0, y0, x1-1, y1-1], clamping only at image edges.
+        ox0 = max(0, x0 - fw)
+        oy0 = max(0, y0 - fw)
+        ox1 = min(out.width - 1, (x1 - 1) + fw)
+        oy1 = min(out.height - 1, (y1 - 1) + fw)
+        draw.rectangle([ox0, oy0, ox1, oy1], outline=color, width=fw)
+        if label:
+            tb = draw.textbbox((0, 0), label, font_size=font_size)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            lx = min(max(2, ox0), max(2, out.width - tw - 8))
+            ly = oy0 - th - 6 if oy0 >= th + 8 else min(out.height - th - 6, oy0 + fw + 2)
+            ly = max(2, ly)
+            draw.rectangle([lx - 2, ly - 2, lx + tw + 4, ly + th + 2], fill=color)
+            draw.text((lx + 1, ly), label, fill=(255, 255, 255), font_size=font_size)
+    return out
 
 
 def render(image, variant, max_long_edge=0):
     if variant.rotate:
         image = _rotate_clockwise(image, variant.rotate)
+    base_size = image.size
     left, top, right, bottom = variant.box
     if (left, top, right, bottom) != (0.0, 0.0, 1.0, 1.0):
         image = image.crop(crop_box(variant.box, image.width, image.height))
@@ -332,6 +412,10 @@ def render(image, variant, max_long_edge=0):
     image = image.convert("RGB")
     if variant.grid:
         image = draw_grid(image, variant.grid)
+    if variant.draw_boxes:
+        image = draw_boxes_overlay(image, variant.draw_boxes, base_size)
+    if variant.isolate:
+        image = isolate_crop(image, pad=variant.pad)
     return image
 
 
@@ -347,13 +431,17 @@ def save(image, path, quality=90):
     return {"path": str(path), "width": image.width, "height": image.height, "bytes": path.stat().st_size, "kilobytes": round(path.stat().st_size / 1024, 1)}
 
 
-def target_suffix(src, format):
+def target_suffix(src, format, isolate=False):
     if format not in ("auto", "png", "jpeg"):
         raise ValueError("--format must be auto, png or jpeg")
     if format == "png":
         return ".png"
     if format == "jpeg":
         return ".jpg"
+    if isolate:
+        # Isolated verification crops stay lossless by default so thin red frames and fine edges
+        # suffer no JPEG ringing and interior pixels match the oriented source exactly.
+        return ".png"
     # Lossless output for images that arrived lossless (screenshots, plots, pixel art), JPEG for
     # photographs and camera raw, where a PNG would only be bigger.
     return ".png" if Path(src).suffix.lower() in (".png", ".webp", ".gif", ".bmp", ".ppm") else ".jpg"
@@ -362,34 +450,43 @@ def target_suffix(src, format):
 def prepare(src, out_dir, variants, max_long_edge=0, quality=None, prefix="", manifest=None, format="auto"):
     src = Path(src)
     out_dir = Path(out_dir)
+    if not out_dir.is_dir() and out_dir.suffix.lower() in PILLOW_SUFFIXES + RAW_SUFFIXES:
+        raise ValueError(f"--out takes a directory path, not an image file: {out_dir}")
     if max_long_edge < 0:
         raise ValueError("--max-long-edge must be nonnegative")
+    if max_long_edge and any(v.isolate for v in variants):
+        raise ValueError("--max-long-edge would resize an isolated crop; omit it or run without --isolate/--preset verify")
+    for variant in variants:
+        check_isolate_native(variant.isolate, variant.grid, variant.long_edge, variant.scale, variant.contrast, variant.sharpen)
     for text in [prefix] + [v.name for v in variants]:
         if "/" in text or "\\" in text:
             raise ValueError("prefix and variant name must not contain path separators")
-    suffix = target_suffix(src, format)
-    targets = [out_dir / f"{prefix}{src.stem}_{v.name}{suffix}" for v in variants]
+    suffixes = [target_suffix(src, format, isolate=v.isolate) for v in variants]
+    targets = [out_dir / f"{prefix}{src.stem}_{v.name}{suffix}" for v, suffix in zip(variants, suffixes)]
     if len(set(targets)) != len(targets) or any(p.exists() or p.resolve() == src.resolve() for p in targets):
         raise ValueError("prep would overwrite a source or output; choose a new --out or --prefix")
     results = []
     with display_image(src) as image:
-        for variant, target in zip(variants, targets):
+        for variant, target, suffix in zip(variants, targets, suffixes):
             base_size = (image.height, image.width) if variant.rotate in (90, 270) else image.size
             with render(image, variant, max_long_edge=max_long_edge) as rendered:
                 saved = save(rendered, target, quality=quality if quality is not None else variant.quality)
-            saved.update(
-                {
-                    "variant": variant.name,
-                    "box": list(variant.box),
-                    "source": str(src.resolve()),
-                    "source_size": list(base_size),
-                    "box_pixels": list(crop_box(variant.box, *base_size)),
-                    "transform": asdict(variant),
-                    "max_long_edge": max_long_edge,
-                    "format": suffix.lstrip("."),
-                }
-            )
-            results.append(saved)
+            entry = {
+                **saved,
+                "variant": variant.name,
+                "box": list(variant.box),
+                "source": str(src.resolve()),
+                "source_size": list(base_size),
+                "box_pixels": list(crop_box(variant.box, *base_size)),
+                "transform": asdict(variant),
+                "max_long_edge": max_long_edge,
+                "format": suffix.lstrip("."),
+            }
+            if variant.isolate:
+                entry["pad"] = variant.pad
+            if variant.draw_boxes:
+                entry["draw_boxes"] = [{"box": list(b), "box_pixels": list(crop_box(b, *base_size)), "label": lbl} for b, lbl in variant.draw_boxes]
+            results.append(entry)
     if manifest:
         ledger.write_json(Path(manifest), {"variants": results})
     return results
@@ -409,8 +506,48 @@ def parse_box(text):
     return box
 
 
-def custom_variants(box=None, long_edge=0, scale=1.0, contrast=1.0, sharpen=1.0, quality=90, name=None, rotate=0, grid=0):
-    default_name = "crop" if box else ("grid" if grid else "full")
+def parse_draw_box(text):
+    if isinstance(text, (list, tuple)) and len(text) == 2 and isinstance(text[0], (list, tuple)):
+        return parse_box(text[0]), str(text[1])
+    raw = str(text).strip()
+    if "," in raw:
+        coords, _, label = raw.partition(":")
+        return parse_box(coords), label.strip()
+    return parse_box(raw), ""
+
+
+def custom_variants(
+    box=None,
+    long_edge=0,
+    scale=1.0,
+    contrast=1.0,
+    sharpen=1.0,
+    quality=90,
+    name=None,
+    rotate=0,
+    grid=0,
+    isolate=False,
+    pad=28,
+    draw_boxes=None,
+):
+    parsed_draw = tuple(parse_draw_box(item) for item in (draw_boxes or ()))
+    if isolate and not box:
+        raise ValueError("--isolate requires --box left,top,right,bottom")
+    if parsed_draw and box:
+        raise ValueError("--draw-box draws on the full view; omit --box or use --preset verify for paired views")
+    if isolate and (pad < ISOLATE_FRAME_WIDTH or pad > 512):
+        raise ValueError(f"--pad must be between {ISOLATE_FRAME_WIDTH} and 512 pixels")
+    check_isolate_native(isolate, grid, long_edge, scale, contrast, sharpen)
+    if isolate:
+        default_name = "isolated"
+    elif box:
+        default_name = "crop"
+    elif parsed_draw:
+        default_name = "overlay"
+    elif grid:
+        default_name = "grid"
+    else:
+        default_name = "full"
     spec = Variant(
         name or default_name,
         box=parse_box(box) if box else (0.0, 0.0, 1.0, 1.0),
@@ -421,11 +558,31 @@ def custom_variants(box=None, long_edge=0, scale=1.0, contrast=1.0, sharpen=1.0,
         quality=quality,
         rotate=rotate,
         grid=grid,
+        isolate=isolate,
+        pad=pad,
+        draw_boxes=parsed_draw,
     )
     return [spec]
 
 
-def variant_list(preset, box=None, long_edge=0, scale=1.0, contrast=1.0, sharpen=1.0, quality=90, name=None, rotate=0, grid=0):
+PRESET_CHOICES = list(PRESETS) + ["verify"]
+
+
+def variant_list(
+    preset,
+    box=None,
+    long_edge=0,
+    scale=1.0,
+    contrast=1.0,
+    sharpen=1.0,
+    quality=90,
+    name=None,
+    rotate=0,
+    grid=0,
+    isolate=False,
+    pad=28,
+    draw_boxes=None,
+):
     if long_edge < 0 or not 1 <= quality <= 100:
         raise ValueError("long edge must be nonnegative; JPEG quality must be 1 to 100")
     if not all(math.isfinite(v) and v > 0 for v in (scale, contrast, sharpen)):
@@ -434,10 +591,54 @@ def variant_list(preset, box=None, long_edge=0, scale=1.0, contrast=1.0, sharpen
         raise ValueError("--rotate must be 0, 90, 180 or 270")
     if grid < 0 or grid == 1 or grid > 20:
         raise ValueError("--grid divisions must be 0 (off) or between 2 and 20")
-    if box or long_edge or scale != 1.0 or contrast != 1.0 or sharpen != 1.0 or name or rotate or grid:
-        return custom_variants(box, long_edge, scale, contrast, sharpen, quality, name, rotate=rotate, grid=grid)
+    if pad < ISOLATE_FRAME_WIDTH or pad > 512:
+        raise ValueError(f"--pad must be between {ISOLATE_FRAME_WIDTH} and 512 pixels")
+    if preset == "verify":
+        if not box:
+            raise ValueError("--preset verify requires --box left,top,right,bottom")
+        if isolate:
+            raise ValueError("--preset verify creates its own isolated view; omit --isolate")
+        if draw_boxes:
+            raise ValueError("--preset verify draws --box automatically; omit --draw-box")
+        if scale != 1.0 or contrast != 1.0 or sharpen != 1.0:
+            raise ValueError("--preset verify keeps native crop pixels; omit --scale, --contrast and --sharpen")
+        parsed_box = parse_box(box)
+        prefix_name = f"{name}_" if name else ""
+        return [
+            Variant(
+                f"{prefix_name}overlay",
+                long_edge=long_edge or 1568,
+                quality=quality,
+                rotate=rotate,
+                grid=grid or 10,
+                draw_boxes=((parsed_box, name or ""),),
+            ),
+            Variant(
+                f"{prefix_name}isolated",
+                box=parsed_box,
+                quality=quality,
+                rotate=rotate,
+                isolate=True,
+                pad=pad,
+            ),
+        ]
+    if box or long_edge or scale != 1.0 or contrast != 1.0 or sharpen != 1.0 or name or rotate or grid or isolate or draw_boxes:
+        return custom_variants(
+            box,
+            long_edge,
+            scale,
+            contrast,
+            sharpen,
+            quality,
+            name,
+            rotate=rotate,
+            grid=grid,
+            isolate=isolate,
+            pad=pad,
+            draw_boxes=draw_boxes,
+        )
     if preset not in PRESETS:
-        raise ValueError(f'unknown preset {preset!r}; choose from {", ".join(PRESETS)}')
+        raise ValueError(f'unknown preset {preset!r}; choose from {", ".join(PRESET_CHOICES)}')
     return [replace(v, quality=quality) for v in PRESETS[preset]]
 
 

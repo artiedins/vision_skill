@@ -49,6 +49,15 @@ def read_prompt(args):
 
 HIGH_EFFORT_TOKENS = 6000
 QUICK_TOKENS = 2000
+SMALL_REASONING_TOKENS = 4000
+REJECTED_STATUSES = (400, 401, 403, 404, 405, 413, 415, 422)
+UPLOAD_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+
+class CallFailed(ValueError):
+    def __init__(self, message, meta):
+        super().__init__(message)
+        self.meta = meta
 
 
 def resolve_tokens(effort, max_tokens):
@@ -67,9 +76,15 @@ def make_payload(request, preloaded=None):
         raise ValueError("provide a nonempty --prompt, --prompt-file or --prompt - for stdin")
     if type(request.max_tokens) is not int or request.max_tokens < 0:
         raise ValueError("max_tokens must be zero (choose from effort) or a positive integer")
+    explicit_tokens = request.max_tokens
     request.max_tokens = resolve_tokens(request.effort, request.max_tokens)
     if request.effort not in ("none", "minimal", "low", "medium", "high", "default"):
         raise ValueError("unknown reasoning effort")
+    if request.effort in ("high", "medium") and 0 < explicit_tokens < SMALL_REASONING_TOKENS:
+        print(
+            f"vision: WARNING effort={request.effort} with --max-tokens {explicit_tokens} risks finish_reason=length truncation; use --max-tokens 0 ({HIGH_EFFORT_TOKENS}) or lower --effort",
+            file=sys.stderr,
+        )
     prompt = request.prompt
     if request.json_mode and not request.schema:
         prompt += runs.JSON_INSTRUCTION
@@ -172,11 +187,11 @@ def do_call(cfg, request, quiet=False, resume=False):
     except client.ApiError as exc:
         # Explicit request/auth rejections have no generation to retry. Ambiguous failures
         # (timeouts, 429s, 5xx) leave the pending marker behind as a record of what was in flight.
-        if exc.status in (400, 401, 403, 404, 405, 413, 415, 422):
+        if exc.status in REJECTED_STATUSES:
             pending_path.unlink(missing_ok=True)
         raise
     if not isinstance(body, dict):
-        raise ValueError("invalid API response; request remains pending")
+        raise CallFailed("invalid API response; request remains pending", {"cost": None, "run_md": None})
     ledger.write_json(pending_path, dict(meta, response=body))
     answer, _ = client.answer_of(body)
     meta.update(client.usage_record(body, payload["model"]))
@@ -206,7 +221,7 @@ def do_call(cfg, request, quiet=False, resume=False):
         # Unknown cost stays unknown; the pending marker keeps the response for later reconciliation.
         print("vision: WARNING no reported cost; this call is excluded from totals until reconciled", file=sys.stderr)
     if not meta["success"]:
-        raise ValueError(failure_message(meta, structured))
+        raise CallFailed(failure_message(meta, structured), meta)
     if not quiet:
         print(json.dumps(parsed, indent=2, ensure_ascii=False) if structured else answer)
     return {"meta": meta, "answer": answer, "parsed": parsed, "skipped": False, "encoded_images": encoded_images}
@@ -356,8 +371,13 @@ def cmd_prep(cfg, args):
         name=args.name,
         rotate=args.rotate,
         grid=args.grid,
+        isolate=args.isolate,
+        pad=args.pad,
+        draw_boxes=args.draw_box,
     )
     out_dir = Path(args.out) if args.out else (cfg.prepared_dir() / runs.run_name("prep", "img"))
+    if args.out and not out_dir.is_dir() and out_dir.suffix.lower() in images.PILLOW_SUFFIXES + images.RAW_SUFFIXES:
+        raise ValueError(f"--out takes a directory path, not an image file: {args.out}")
     manifest = None
     if args.manifest:
         manifest = Path(args.manifest)
@@ -495,20 +515,66 @@ def result_row(cfg, result, tag):
         "tag": tag,
         "model": meta["model"],
         "cost": meta["cost"],
+        "unknown_cost": meta["cost"] is None,
         "skipped": result["skipped"],
         "answer": result["parsed"] if result["parsed"] is not None else result["answer"],
         "run": str(runs.resolve_saved_path(meta["run_md"], cfg)),
     }
 
 
+def preflight_requests(requests):
+    # Fail before any paid call if an input image path is missing, empty, or an unsupported format.
+    for request in requests:
+        for raw_path in request.image_paths:
+            path = Path(raw_path)
+            if not path.is_file():
+                raise ValueError(f"preflight failed ({request.tag or request.model}): image not found: {path}")
+            if path.stat().st_size == 0:
+                raise ValueError(f"preflight failed ({request.tag or request.model}): image is empty: {path}")
+            if path.suffix.lower() not in UPLOAD_SUFFIXES:
+                raise ValueError(f"preflight failed ({request.tag or request.model}): send JPEG/PNG/WebP or still GIF, not {path.suffix or path.name}; use prep first")
+
+
 def attempt(cfg, request, resume=False):
     # One call, returned as a result row whatever happens: a failed call (rejected pin, truncated
-    # answer, empty content) carries an error field so the answers already paid for survive.
+    # answer, empty content) carries an error field so the answers already paid for survive, along
+    # with any billed cost so --max-spend and summaries count failed paid calls accurately.
     try:
         return result_row(cfg, do_call(cfg, request, quiet=True, resume=resume), request.tag)
-    except (ValueError, client.ApiError) as exc:
+    except CallFailed as exc:
         print(f"vision: {request.tag} ({request.model}) failed: {exc}", file=sys.stderr)
-        return {"tag": request.tag, "model": request.model, "error": str(exc), "cost": None, "skipped": False}
+        cost = exc.meta.get("cost")
+        row = {
+            "tag": request.tag,
+            "model": request.model,
+            "error": str(exc),
+            "cost": cost,
+            "unknown_cost": cost is None,
+            "skipped": False,
+        }
+        if exc.meta.get("run_md"):
+            row["run"] = str(runs.resolve_saved_path(exc.meta["run_md"], cfg))
+        return row
+    except client.ApiError as exc:
+        print(f"vision: {request.tag} ({request.model}) failed: {exc}", file=sys.stderr)
+        return {
+            "tag": request.tag,
+            "model": request.model,
+            "error": str(exc),
+            "cost": None,
+            "unknown_cost": exc.status not in REJECTED_STATUSES,
+            "skipped": False,
+        }
+    except ValueError as exc:
+        print(f"vision: {request.tag} ({request.model}) failed: {exc}", file=sys.stderr)
+        return {
+            "tag": request.tag,
+            "model": request.model,
+            "error": str(exc),
+            "cost": None,
+            "unknown_cost": False,
+            "skipped": False,
+        }
 
 
 def write_panel(path, prompt, rows):
@@ -516,7 +582,8 @@ def write_panel(path, prompt, rows):
     lines = [f"# Panel: {completed} of {len(rows)} completed", "", prompt]
     for row in rows:
         if "error" in row:
-            lines += ["", f'## {row["model"]}, FAILED', "", row["error"]]
+            cost_note = f", {ledger.money(row['cost'])}" if row.get("cost") is not None else ""
+            lines += ["", f'## {row["model"]}, FAILED{cost_note}', "", row["error"]]
         else:
             answer = row["answer"] if isinstance(row["answer"], str) else json.dumps(row["answer"], indent=2)
             lines += ["", f'## {row["model"]}, {ledger.money(row["cost"])}', "", answer]
@@ -525,8 +592,21 @@ def write_panel(path, prompt, rows):
 
 
 def budget_spent(rows):
-    # Only calls that actually ran count toward a --max-spend cap; resumed rows were paid earlier.
-    return sum((row.get("cost") or 0) for row in rows if "error" not in row and not row.get("skipped"))
+    # Count every newly billed call in this run, including failed calls that returned usage.cost.
+    # Resumed rows were paid earlier and do not count toward this run's --max-spend cap.
+    return sum((row.get("cost") or 0) for row in rows if not row.get("skipped"))
+
+
+def not_attempted_row(request, max_spend):
+    return {
+        "tag": request.tag,
+        "model": request.model,
+        "cost": None,
+        "unknown_cost": False,
+        "skipped": False,
+        "not_attempted": True,
+        "error": f"not attempted: --max-spend {max_spend:g} reached",
+    }
 
 
 def cmd_panel(cfg, args):
@@ -540,16 +620,16 @@ def cmd_panel(cfg, args):
     prompt = read_prompt(args)
     path = Path(args.out_dir or cfg.runs_dir()) / (runs.run_name(args.tag or "panel", "panel") + ".md")
     requests = [request_from_args(args, model, prompt) for model in models]
+    preflight_requests(requests)
     rows = []
     try:
         # Models are independent, so a panel runs concurrently: three opinions cost one call's
-        # latency instead of three. Ledger writes stay safe because each call locks only its own
-        # short registry update, never the network request.
+        # latency instead of three. --max-spend is checked between parallel worker groups.
         for start in range(0, len(requests), args.workers):
             chunk = requests[start : start + args.workers]
             spent = budget_spent(rows)
             if args.max_spend is not None and spent >= args.max_spend:
-                rows.extend({"tag": request.tag, "model": request.model, "cost": None, "skipped": False, "error": f"not attempted: --max-spend {args.max_spend:g} reached"} for request in chunk)
+                rows.extend(not_attempted_row(request, args.max_spend) for request in chunk)
                 continue
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 # pool.map hands the request in as the only argument, so bind cfg here.
@@ -557,15 +637,24 @@ def cmd_panel(cfg, args):
             write_panel(path, prompt, rows)
     finally:
         write_panel(path, prompt, rows)
-        failed = sum(1 for row in rows if "error" in row)
-        print(f"vision: panel {len(rows) - failed}/{len(requests)} completed, {ledger.money(budget_spent(rows))} new spend; {path}", file=sys.stderr)
+        summary = batch_summary(rows, len(requests))
+        extra = []
+        if summary["not_attempted"]:
+            extra.append(f'{summary["not_attempted"]} not attempted')
+        if summary["unknown_costs"]:
+            extra.append(f'{summary["unknown_costs"]} unknown cost')
+        suffix = f' ({", ".join(extra)})' if extra else ""
+        print(
+            f'vision: panel {summary["completed"]}/{len(requests)} completed{suffix}, ' f'{ledger.money(summary["new_cost"])} reported new spend; {path}',
+            file=sys.stderr,
+        )
         if args.json:
             print(json.dumps(rows, indent=2, ensure_ascii=False))
         elif not args.quiet:
             for row in rows:
                 print(f'\n{row["model"]}:\n{row.get("error") or row["answer"]}')
-    if failed:
-        raise ValueError(f"{failed} of {len(requests)} panel calls failed; see {path}")
+    if summary["failed"] or summary["not_attempted"]:
+        raise ValueError(f'{summary["failed"] + summary["not_attempted"]} of {len(requests)} panel calls incomplete; see {path}')
 
 
 def batch_requests(args):
@@ -615,29 +704,46 @@ def batch_requests(args):
 
 def batch_summary(rows, total):
     done = [row for row in rows if "error" not in row]
-    fresh = [row for row in done if not row.get("skipped")]
-    cost = sum((row.get("cost") or 0) for row in fresh)
+    resumed = [row for row in done if row.get("skipped")]
+    not_attempted = [row for row in rows if row.get("not_attempted")]
+    failed = [row for row in rows if "error" in row and not row.get("not_attempted")]
+    unknown_costs = [row for row in rows if row.get("unknown_cost")]
+    attempted = [row for row in rows if not row.get("skipped") and not row.get("not_attempted")]
+    billed_new = [row for row in attempted if "error" not in row or row.get("cost") is not None or row.get("unknown_cost")]
+    cost = budget_spent(rows)
     return {
         "completed": len(done),
-        "failed": len(rows) - len(done),
-        "resumed": len(done) - len(fresh),
-        "new_calls": len(fresh),
+        "failed": len(failed),
+        "not_attempted": len(not_attempted),
+        "resumed": len(resumed),
+        "attempted": len(attempted),
+        "new_calls": len(billed_new),
+        "unknown_costs": len(unknown_costs),
         "new_cost": cost,
         "total": total,
     }
 
 
 def cmd_batch(cfg, args):
+    if args.workers < 1:
+        raise ValueError("--workers must be at least 1")
     if args.max_spend is not None and args.max_spend < 0:
         raise ValueError("--max-spend must be nonnegative")
     requests = batch_requests(args)
+    preflight_requests(requests)
     rows = []
     try:
-        for request in requests:
+        # --max-spend is checked before each chunk. With --workers 1 (default), checks happen
+        # before every single call; with --workers > 1, checks happen between parallel groups.
+        for start in range(0, len(requests), args.workers):
+            chunk = requests[start : start + args.workers]
             if args.max_spend is not None and budget_spent(rows) >= args.max_spend:
-                rows.append({"tag": request.tag, "model": request.model, "cost": None, "skipped": False, "error": f"not attempted: --max-spend {args.max_spend:g} reached"})
+                rows.extend(not_attempted_row(request, args.max_spend) for request in chunk)
+            elif args.workers == 1 or len(chunk) == 1:
+                rows.append(attempt(cfg, chunk[0], resume=not args.redo))
             else:
-                rows.append(attempt(cfg, request, resume=not args.redo))
+                with ThreadPoolExecutor(max_workers=min(args.workers, len(chunk))) as pool:
+                    rows.extend(pool.map(lambda request: attempt(cfg, request, resume=not args.redo), chunk))
             if args.out:
                 ledger.write_json(Path(args.out), rows)
     finally:
@@ -648,16 +754,25 @@ def cmd_batch(cfg, args):
         elif not args.quiet:
             for row in rows:
                 print(f'{row["tag"]}: {row.get("error") or row["answer"]}')
+        details = [f'{summary["new_calls"]} newly recorded calls ({summary["resumed"]} resumed from cache)']
+        if summary["failed"]:
+            details.append(f'{summary["failed"]} failed')
+        if summary["not_attempted"]:
+            details.append(f'{summary["not_attempted"]} not attempted')
+        if summary["unknown_costs"]:
+            details.append(f'{summary["unknown_costs"]} unknown cost')
         print(
-            f'vision: batch {summary["completed"]}/{summary["total"]} completed, '
-            f'{summary["new_calls"]} newly recorded calls ({summary["resumed"]} resumed from cache); '
-            f'reported new cost {ledger.money(summary["new_cost"])}',
+            f'vision: batch {summary["completed"]}/{summary["total"]} completed, ' f'{", ".join(details)}; ' f'reported new cost {ledger.money(summary["new_cost"])}',
             file=sys.stderr,
         )
         if after["pending"] or after["unknown_costs"]:
-            print("vision: WARNING batch cost is incomplete; unresolved request/cost remains", file=sys.stderr)
-    if summary["failed"]:
-        raise ValueError(f'{summary["failed"]} of {summary["total"]} batch items failed; results on disk may be partial')
+            print(
+                f'vision: WARNING batch cost is incomplete ({len(after["pending"])} pending request(s), {after["unknown_costs"]} unknown cost(s))',
+                file=sys.stderr,
+            )
+    if summary["failed"] or summary["not_attempted"]:
+        incomplete = summary["failed"] + summary["not_attempted"]
+        raise ValueError(f'{incomplete} of {summary["total"]} batch items incomplete ({summary["failed"]} failed, {summary["not_attempted"]} not attempted); results on disk may be partial')
 
 
 def cmd_start(cfg, args):
@@ -677,7 +792,9 @@ def cmd_cost(cfg, args):
     print(f'session: {data["calls_session"]} calls, {ledger.money(data["cost_session"])} reported')
     print(f'ledger total: {data["calls_total"]} calls, {ledger.money(data["cost_total"])} reported')
     if data["pending"] or data["unknown_costs"]:
-        print("WARNING: totals are incomplete; an unresolved request or unknown cost remains")
+        ids = [item.get("request_id") or item.get("id") or "?" for item in data["pending"]]
+        suffix = f': {", ".join(ids)}' if ids else ""
+        print(f'WARNING: totals are incomplete ({len(data["pending"])} pending request(s), {data["unknown_costs"]} unknown cost(s)){suffix}')
     for model, entry in data["by_model"].items():
         print(f'{model}: {entry["calls"]} calls, {ledger.money(entry["cost"])} reported')
 
@@ -748,22 +865,25 @@ def build_parser():
     p.add_argument("images", nargs="+")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_info)
-    p = sub.add_parser("prep", help="oriented image derivatives into scratch (or --out); never overwrite")
+    p = sub.add_parser("prep", help="oriented image derivatives into scratch (or --out directory); never overwrite")
     p.add_argument("images", nargs="+")
-    p.add_argument("--out", help="destination directory; defaults to a fresh folder under <state_dir>/prepared/")
-    p.add_argument("--preset", default="provider", choices=list(images.PRESETS))
+    p.add_argument("--out", help="destination directory (not an image file); defaults to a fresh folder under <state_dir>/prepared/")
+    p.add_argument("--preset", default="provider", choices=images.PRESET_CHOICES)
     p.add_argument("--box", help="left,top,right,bottom as fractions of oriented source")
+    p.add_argument("--isolate", action="store_true", help="with --box: place native crop on a neutral border with a 2 px outward red frame (lossless PNG under --format auto)")
+    p.add_argument("--pad", type=int, default=28, help="with --isolate or --preset verify: neutral border thickness in pixels, default 28")
+    p.add_argument("--draw-box", action="append", default=[], help="draw an outward box left,top,right,bottom[:label] onto the full or gridded view; repeatable")
     p.add_argument("--long-edge", type=int, default=0, help="downsize only; implies one full/crop variant")
     p.add_argument("--scale", type=float, default=1.0)
     p.add_argument("--contrast", type=float, default=1.0)
     p.add_argument("--sharpen", type=float, default=1.0)
     p.add_argument("--rotate", type=int, default=0, choices=list(images.ROTATE_ANGLES), help="rotate clockwise by 90, 180 or 270 degrees before cropping")
-    p.add_argument("--grid", nargs="?", const=10, type=int, default=0, help="draw a labeled fractional coordinate grid (default 10 divisions, range 2-20) to guide --box crops")
+    p.add_argument("--grid", nargs="?", const=10, type=int, default=0, help="draw a labeled fractional coordinate grid on all four edges (default 10 divisions, range 2-20)")
     p.add_argument("--quality", type=int, default=90)
     p.add_argument("--name")
     p.add_argument("--prefix", default="")
     p.add_argument("--max-long-edge", type=int, default=0)
-    p.add_argument("--format", default="auto", choices=["auto", "png", "jpeg"], help="output format; auto writes PNG for PNG/WebP/GIF sources and JPEG otherwise")
+    p.add_argument("--format", default="auto", choices=["auto", "png", "jpeg"], help="output format; auto writes PNG for PNG/WebP/GIF sources and --isolate crops, JPEG otherwise")
     p.add_argument("--manifest")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_prep)
@@ -817,7 +937,8 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p.add_argument("--effort", default="high", choices=["none", "minimal", "low", "medium", "high", "default"])
     p.add_argument("--max-tokens", type=int, default=0, help="output token cap; 0 picks 6000 at high/medium effort and 2000 otherwise")
-    p.add_argument("--max-spend", type=float, help="stop starting new calls once this many dollars were spent in this batch")
+    p.add_argument("--workers", type=int, default=1, help="tasks run concurrently, default 1 (serial); --max-spend is checked between worker chunks")
+    p.add_argument("--max-spend", type=float, help="stop starting new chunks once this many dollars were spent in this batch")
     p.set_defaults(func=cmd_batch)
     p = sub.add_parser("probe", help="paid reachability check: one tiny call per pinned endpoint")
     p.add_argument("--models", help="comma-separated short names or slugs; default all allowed models")

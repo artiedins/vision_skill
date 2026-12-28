@@ -66,6 +66,27 @@ Every pin above answered the synthetic probe card on 2026-12-23 with `number_rea
   (`amazon-bedrock/global`, `google-vertex/global`) to narrow it.
 - Effort `none` is rejected by most pinned endpoints; `low` is the practical floor.
 
+## Dated localization and script observations
+
+Recorded in 2026-12 during multi-document coordinate localization and blind verification checks
+(printed forms, tables, dense scans, and historical cursive):
+
+- **`openai/gpt-6.1-terra`** (`openai/flex`): fast, low-cost everyday default for UI screenshots,
+  printed documents, and tighter single-entry crops. Struggles on degraded cursive or historical
+  script, where it can report false clipping or garbled characters.
+- **`google/gemini-4-carbon`** (`google-ai-studio/flex`): stronger on wide multi-column tables,
+  multi-field forms, and difficult handwriting at `--effort low`. Treat its readings as evidence
+  rather than proof; independent runs on the same difficult word can return different spellings.
+- **`meta/muse-ember-1.1`** (`google-vertex/global`): best value for bulk triage, frame sweeps, and
+  simple layout checks, but prone to `finish_reason=length` truncation on dense coordinate JSON when
+  given tight token caps and to coordinate drift on tall scans.
+- **`openai/gpt-6.2-sol`** (`amazon-bedrock/global`): same listed per-token price as Carbon, but
+  higher billed token usage in the observed seven-document pass, without more reliable wide-layout
+  coverage.
+- **Cross-family overlap is triage, not proof.** In that check, two models agreeing closely on a
+  box still clipped at least one edge on a majority of the hard scans; verify high-stakes boxes
+  blind rather than trusting overlap alone.
+
 ## Claims to distrust
 
 These failure modes hold across vision model families, so treat them as limits of the task rather

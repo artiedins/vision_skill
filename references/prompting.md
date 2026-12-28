@@ -9,6 +9,14 @@ or a location, and a model cannot recover a missing measurement from a fluent de
 Ask one bounded question before expanding. A plot-reading prompt needs axes and units; a design
 prompt needs audience, constraints and preferences; a defect hunt needs a definition of the defect.
 
+## Facts to supply vs answers to withhold
+
+Supply context when **locating or comparing**: target definition, known scale references, column
+headers, capture constraints, and image order. Withhold the expected answer when **verifying**: do
+not tell a blind reader what name, number, or defect you hope to find inside an isolated crop, and
+do not reuse the locator's conversation thread. Showing the expected text encourages confirmation
+bias and fluent completion of clipped words.
+
 ## Coordinates
 
 Use fractions `(left, top, right, bottom)`, origin at the top left of each EXIF-oriented image, and
@@ -18,7 +26,18 @@ manifest. A box is an approximate region, not a segmentation mask.
 
 When fractional coordinates or crop boxes matter, prepare a gridded overview with
 `prep photo.jpg --grid 10 --out /tmp/pq_scratch/grid` so the model can read fractional ticks
-directly from the image. Keep an unmodified reference for color, texture, or fine-edge inspection.
+directly from all four edges of the image. Keep an unmodified reference for color, texture, or
+fine-edge inspection. For elongated or multi-column targets (table rows, multi-line entries, wide
+banners), ask for visible **start and end anchors** (first word/landmark and rightmost/last
+word/landmark) before the box coordinates; naming both endpoints reduces premature right-edge or
+bottom-edge cutoffs.
+
+## Capture coverage before visual verdicts
+
+When checking a browser screenshot, PDF page render, or multi-panel layout, require the reader to
+report capture coverage first (`visible`, `partial`, or `not captured`) for the target region before
+giving a pass/fail verdict. A blank, mis-scrolled, or viewport-clipped screenshot cannot clear
+elements outside the captured pixels.
 
 Send an overview, then ask which regions would answer the remaining question, and crop those from
 the oriented original. A native crop shows detail a resized overview lost; magnifying a blurred crop

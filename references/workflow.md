@@ -13,6 +13,40 @@ debugging a visual artifact, choosing between candidates, or measuring what the 
    model's answer cannot anchor. When two independent answers disagree, settle the disagreement in
    pixels or with a decisive crop rather than with a third opinion.
 
+**Iterate in a thread; verify in a fresh call.** Use a thread while exploring or refining a layout,
+crop, or hypothesis. Switch to a fresh call with no prior history and no expected label whenever you
+need to verify whether a cropped region actually contains complete, legible evidence.
+
+## Separating locating from verifying
+
+When a task needs accurate region bounds or high-stakes extraction (document callouts, table cells,
+instrument displays, product defects, map parcels, or chart annotations), split finding from
+checking:
+
+1. **Define success locally first.** List required anchors (first/last line, rightmost column, unit,
+   endpoint) and separate text that must appear in the pixels from facts supplied elsewhere. Check
+   source dimensions and orientation with `info`.
+2. **Locate with context.** Prepare a gridded overview (`prep --grid 10`) when precise coordinates
+   matter, and ask for visible start/end anchors alongside fractional bounds `[left, top, right,
+   bottom]`. Cross-family disagreement (for example, low box IoU between two models) flags divergent
+   interpretations to inspect; high overlap alone does not prove completeness because two models
+   can clip the same edge.
+3. **Verify blind at native resolution.** Generate paired views from the exact candidate box with
+   `prep photo.jpg --preset verify --box L,T,R,B --out /tmp/pq_scratch/check` (or `--isolate` for
+   just the framed crop). Send only the `isolated` native PNG to a fresh standalone call with no
+   expected text or label, asking for verbatim visible content, `clipped_edges`, and unrelated
+   material.
+4. **Compare outside the model.** Check the blind reading against your required anchors in code or
+   by inspection. A whole missing column can leave zero clipped characters, and a spelling ambiguity
+   calls for a better reader or source check rather than a wider box. Treat a missing, empty or
+   malformed verdict field as unknown, never as a clean pass; JSON parsing alone does not validate
+   the fields you asked for.
+5. **Refine with an overlay, then re-verify blind.** If an edge clipped or missed an anchor, send
+   the `overlay` view (gridded full image with the outward box drawn) plus the current fractions and
+   exact blind feedback, ask which edge to move and why, regenerate with `prep --preset verify`, and
+   run a fresh blind check. Bound this loop to one or two correction passes before stopping for
+   human review, and re-verify whenever final exported coordinates change.
+
 Write each verified finding into `NOTES.md` or the deliverable as soon as you confirm it. Threads
 under `/tmp/pq_scratch/vision/threads/` are working state, not documentation.
 

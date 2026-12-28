@@ -39,7 +39,8 @@ python3 skills/vision_skill/scripts/vision.py cost
 
 Commands: `status`, `models`, `probe`, `info`, `prep`, `ask`, `panel`, `threads`, `batch`, `start`,
 `cost`, `spend`. Global flags (`--state-dir`, `--env-file`, `--timeout`) go before the command.
-`panel` and `batch` accept `--max-spend` and stop starting new calls once spend reaches that limit.
+`panel` and `batch` preflight image paths before paid work, accept `--workers` and `--max-spend`
+(checked between parallel chunks), and count billed failed calls toward spend totals.
 
 For an agent, start with [SKILL.md](SKILL.md). [models](references/models.md) covers pins, live
 prices and capabilities, [prompting](references/prompting.md) covers prompt craft and coordinates,
@@ -74,9 +75,14 @@ timeout or 5xx stay as evidence and do not block later calls.
 Uploads apply EXIF orientation, scale 16-bit integer and float inputs cleanly without clipping to
 white, convert embedded color profiles to sRGB (falling back safely on damaged profiles), flatten
 transparency onto white, strip metadata, re-encode JPEGs at `quality=92`, and send PNG, WebP and
-still GIF inputs losslessly as PNG. `prep` writes PNG for lossless sources and JPEG otherwise,
-supports `--rotate {0,90,180,270}` and `--grid [N]` fractional coordinate overlays, and refuses to
-overwrite. Stripped metadata does not hide visible faces, addresses or text.
+still GIF inputs losslessly as PNG. `prep` writes PNG for lossless sources and `--isolate` crops
+(JPEG otherwise), supports `--rotate {0,90,180,270}`, `--grid [N]` (labeled on all four edges),
+`--isolate`/`--pad` (native framed crops for blind verification), repeatable `--draw-box` outward
+overlays, and `--preset verify` (paired overlay + isolated views from one box), and refuses to
+overwrite or accept an image filename for `--out`. Isolated crops reject flags that would resize,
+grid or color-adjust them, and `--preset verify` rejects conflicting transform flags instead of
+ignoring them. Stripped metadata does not hide visible faces, addresses or text. Shared docs,
+examples and tests stay generic: no project names, people or private records.
 
 ## Tests
 
@@ -84,9 +90,10 @@ overwrite. Stripped metadata does not hide visible faces, addresses or text.
 python3 skills/vision_skill/tests/test_skill.py
 ```
 
-Twenty-six offline tests cover JSON extraction, cost formatting, token budgets, model allow-list
-resolution, `.env` merging, endpoint cache invalidation, `prep` formats/rotation/grids/manifests,
-16-bit and ICC normalization, thread snapshot reuse and deletion safety, probe error exit, pending
-marker concurrency, batch resume accounting, and completion/error handling. The tests require no
-network access or credentials, and no test images ship with the skill. Licensed under
-[Apache-2.0](LICENSE).
+Offline unit tests cover JSON extraction, cost formatting, token budgets and small-cap warnings,
+model allow-list resolution, `.env` merging, endpoint cache invalidation, `prep` formats, rotation,
+four-edge grids, `--isolate`, `--draw-box`, `--preset verify`, isolate/verify flag guards, `--out`
+guards, manifests, 16-bit and ICC normalization, thread snapshot reuse and deletion safety, probe
+error exit, pending marker concurrency, preflight path checks, `batch --workers`, failed-call spend
+accounting, and completion/error handling. The tests require no network access or credentials, and
+no test images ship with the skill. Licensed under [Apache-2.0](LICENSE).
